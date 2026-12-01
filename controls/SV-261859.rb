@@ -1,13 +1,13 @@
 control 'SV-261859' do
   title 'PostgreSQL must enforce approved authorizations for logical access to information and system resources
 	in accordance with applicable access control policies.'
-  desc 'Authentication with a DOD-approved PKI certificate does not necessarily imply authorization to access PostgreSQL. To mitigate the risk of unauthorized access to sensitive information by entities that have been issued certificates by DOD-approved PKIs, all DOD systems, including databases, must be properly configured to implement access control policies.
+  desc "Authentication with a #{input('org_name')[:acronym]}-approved PKI certificate does not necessarily imply authorization to access PostgreSQL. To mitigate the risk of unauthorized access to sensitive information by entities that have been issued certificates by #{input('org_name')[:acronym]}-approved PKIs, all #{input('org_name')[:acronym]} systems, including databases, must be properly configured to implement access control policies.
 
 Successful authentication must not automatically give an entity access to an asset or security boundary. Authorization procedures and controls must be implemented to ensure each authenticated entity also has a validated and current authorization. Authorization is the process of determining whether an entity, once authenticated, is permitted to access a specific asset. Information systems use access control policies and enforcement mechanisms to implement this requirement.
 
 Access control policies include identity-based policies, role-based policies, and attribute-based policies. Access enforcement mechanisms include access control lists, access control matrices, and cryptography. These policies and mechanisms must be employed by the application to control access between users (or processes acting on behalf of users) and objects (e.g., devices, files, records, processes, programs, and domains) in the information system.
 
-This requirement is applicable to access control enforcement applications, a category that includes database management systems. If PostgreSQL does not follow applicable policy when approving access, it may be in conflict with networks or other applications in the information system. This may result in users either gaining or being denied access inappropriately and in conflict with applicable policy.'
+This requirement is applicable to access control enforcement applications, a category that includes database management systems. If PostgreSQL does not follow applicable policy when approving access, it may be in conflict with networks or other applications in the information system. This may result in users either gaining or being denied access inappropriately and in conflict with applicable policy."
   desc 'check', %q(Note: The following instructions use the PGDATA environment variable. Refer to APPENDIX-F for instructions on configuring PGDATA.
 
 From the system security plan or equivalent documentation, determine the appropriate permissions on database objects for each kind (group role) of user. If this documentation is missing, this is a finding.
@@ -137,7 +137,7 @@ $ sudo systemctl reload postgresql-${PGVER?})
   tag severity: 'high'
   tag gtitle: 'SRG-APP-000033-DB-000084'
   tag gid: 'V-261859'
-  tag rid: 'SV-261859r1000582_rule'
+  tag rid: 'SV-261859r1137654_rule'
   tag stig_id: 'CD16-00-000300'
   tag fix_id: 'F-65621r1000581_fix'
   tag cci: ['CCI-000213']

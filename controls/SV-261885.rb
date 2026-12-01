@@ -42,56 +42,41 @@ REVOKE SELECT ON some_function FROM bob;'
       skip 'This must be manually reviewed at this time'
     end
   else
-    sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+    sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+    authorized_owners = pg_sql_list(pg_authorized_object_owners)
+    grantee = pg_effective_owner_sql('acl.grantee')
 
-    object_granted_privileges = 'arwdDxtU'
-    object_public_privileges = 'r'
-    object_acl = "^((((#{input('pg_superusers').join('|')})=[#{object_granted_privileges}]+|" \
-                 "=[#{object_public_privileges}]+)/\\w+,?)+|)\\|"
-    object_acl_regex = Regexp.new(object_acl)
+    # Inspect each database separately. An identically named object in another
+    # database can have different privileges and must not be deduplicated.
+    databases = sql.query('SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate AND datallowconn;', [input('pg_db')])
+    describe databases do
+      its('exit_status') { should eq 0 }
+      its('lines') { should_not be_empty }
+    end
 
-    pg_settings_acl = "^((((#{input('pg_superusers').join('|')})=[#{object_granted_privileges}]+|" \
-                      '=rw)/\\w+,?)+)\\|pg_catalog\\|pg_settings\\|v'
-    pg_settings_acl_regex = Regexp.new(pg_settings_acl)
-
-    tested = []
-    objects_sql = 'SELECT n.nspname, c.relname, c.relkind ' \
-                  'FROM pg_catalog.pg_class c ' \
-                  'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
-                  "WHERE c.relkind IN ('r', 'v', 'm', 'S', 'f');"
-
-    databases_sql = 'SELECT datname FROM pg_catalog.pg_database where not datistemplate;'
-    databases_query = sql.query(databases_sql, [input('pg_db')])
-    databases = databases_query.lines
-
-    databases.each do |database|
-      rows = sql.query(objects_sql, [database])
-      next unless rows.methods.include?(:output) # Handle connection disabled on database
-
-      objects = rows.lines
-
-      objects.each do |obj|
-        next if tested.include?(obj)
-
-        schema, object, type = obj.split('|')
-        relacl_sql = "SELECT pg_catalog.array_to_string(c.relacl, E','), " \
-                     'n.nspname, c.relname, c.relkind FROM pg_catalog.pg_class c ' \
-                     'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
-                     "WHERE n.nspname = '#{schema}' AND c.relname = '#{object}' " \
-                     "AND c.relkind = '#{type}';"
-
-        sql_result = sql.query(relacl_sql, [database])
-
-        describe.one do
-          describe sql_result do
-            its('output') { should match object_acl_regex }
-          end
-
-          describe sql_result do
-            its('output') { should match pg_settings_acl_regex }
-          end
+    if databases.exit_status.zero?
+      databases.lines.each do |database|
+        unauthorized_acl_sql = <<~SQL
+          SELECT n.nspname, c.relname, c.relkind,
+                 CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(acl.grantee) END,
+                 acl.privilege_type
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          CROSS JOIN LATERAL pg_catalog.aclexplode(
+            COALESCE(c.relacl, pg_catalog.acldefault(CASE WHEN c.relkind = 'S' THEN 'S'::"char" ELSE 'r'::"char" END, c.relowner))
+          ) acl
+          WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+            AND NOT (
+              #{grantee} IN (#{authorized_owners})
+              OR (acl.grantee = 0 AND acl.privilege_type = 'SELECT')
+              OR (n.nspname = 'pg_catalog' AND c.relname = 'pg_settings'
+                  AND acl.grantee = 0 AND acl.privilege_type IN ('SELECT', 'UPDATE'))
+            );
+        SQL
+        describe sql.query(unauthorized_acl_sql, [database]) do
+          its('exit_status') { should eq 0 }
+          its('output') { should eq '' }
         end
-        tested.push(obj)
       end
     end
 

@@ -1,11 +1,11 @@
 control 'SV-261891' do
   title 'If passwords are used for authentication, PostgreSQL must store only hashed, salted representations of
 	passwords.'
-  desc 'The DOD standard for authentication is DOD-approved PKI certificates.
+  desc "The #{input('org_name')[:acronym]} standard for authentication is #{input('org_name')[:acronym]}-approved PKI certificates.
 
 Authentication based on User ID and Password may be used only when it is not possible to employ a PKI certificate, and requires Authorizing Official (AO) approval.
 
-In such cases, database passwords stored in clear text, using reversible encryption, or using unsalted hashes would be vulnerable to unauthorized disclosure. Database passwords must always be in the form of one-way, salted hashes when stored internally or externally to PostgreSQL.'
+In such cases, database passwords stored in clear text, using reversible encryption, or using unsalted hashes would be vulnerable to unauthorized disclosure. Database passwords must always be in the form of one-way, salted hashes when stored internally or externally to PostgreSQL."
   desc 'check', %q(Note: The following instructions use the PGVER environment variables. Refer to supplementary content APPENDIX-H for PGVER.
 
 To check if password encryption is enabled, as the database administrator (shown here as "postgres"), run the following SQL:
@@ -48,11 +48,11 @@ $ sudo systemctl restart postgresql-${PGVER?})
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
   describe sql.query('SHOW password_encryption;', [input('pg_db')]) do
-    its('output') { should match(/on|true|scram-sha-256/i) }
+    its('output') { should eq 'scram-sha-256' }
   end
 
   passwords_sql = 'SELECT usename FROM pg_shadow ' \
-                  "WHERE passwd !~ '^md5[0-9a-f]+$';"
+                  "WHERE passwd IS NULL OR passwd NOT LIKE 'SCRAM-SHA-256$%';"
 
   describe sql.query(passwords_sql, [input('pg_db')]) do
     its('output') { should eq '' }

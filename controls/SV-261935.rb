@@ -23,10 +23,40 @@ If multiple versions of postgres are installed but are unused, this is a finding
   tag nist: ['SI-2 (6)']
 
   if os.debian?
-    dpkg_packages = command('apt list --installed | grep "postgres"').stdout.split("\n")
-    dpkg_packages.each do |packages|
-      describe(packages) do
-        it { should match input('pg_version') }
+    expected_major = input('pg_version').to_s[/\A\d+/]
+    describe 'The configured PostgreSQL major version' do
+      subject { expected_major }
+      it { should_not be_nil }
+    end
+
+    inventory = command("dpkg-query -W -f='${Package}\\t${db:Status-Status}\\n' 'postgresql*'")
+    describe inventory do
+      its('exit_status') { should eq 0 }
+    end
+
+    installed_packages = inventory.stdout.lines.map(&:split).select { |_, status| status == 'installed' }.map(&:first)
+    versioned_packages = installed_packages.filter_map do |package_name|
+      # Extension package versions (for example pgAudit 16.1) and common-package
+      # versions are independent of the server version. Their package name
+      # identifies the PostgreSQL major version they support.
+      package_major = package_name[/\Apostgresql-(?:client-|server-dev-)?(\d+)(?:-|\z)/, 1]
+      [package_name, package_major] if package_major
+    end
+
+    versioned_packages.each do |package_name, package_major|
+      describe "Installed PostgreSQL component #{package_name}" do
+        subject { package_major }
+        it { should eq expected_major }
+      end
+    end
+
+    if versioned_packages.empty?
+      describe 'PostgreSQL package inventory' do
+        skip 'No versioned PostgreSQL packages were found. Review a source or other non-package installation manually.'
+      end
+    elsif versioned_packages.any? { |_, major| major != expected_major }
+      describe 'Use of additional PostgreSQL major versions' do
+        skip 'Review whether other installed major versions are still used or covered by an approved upgrade transition; remove unused components.'
       end
     end
   elsif os.linux? || os.redhat?

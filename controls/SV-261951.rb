@@ -39,19 +39,25 @@ for instructions on enabling logging.'
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query('CREATE ROLE pgauditrolefailuretest; SET ROLE pgauditrolefailuretest; DROP ROLE postgres; SET ROLE postgres; DROP ROLE pgauditrolefailuretest;', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
-
-    describe command("grep -r \"permission denied to drop role\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*permission denied to drop role.*$/) }
+  if directory(input('pg_audit_log_dir')).exist?
+    marker = postgres_audit_identifier('SV-261951')
+    victim = "#{marker}_victim"
+    result = postgres_audit_probe('SV-261951', sql, marker,
+                                  setup: [["CREATE ROLE #{marker};", /CREATE ROLE/], ["CREATE ROLE #{victim};", /CREATE ROLE/]],
+                                  probes: [["SET ROLE #{marker}; DROP ROLE #{victim};", /ERROR:\s+permission denied to drop role/, false]],
+                                  cleanup: [["DROP ROLE IF EXISTS #{victim};", /DROP ROLE/], ["DROP ROLE IF EXISTS #{marker};", /DROP ROLE/]],
+                                  audit_patterns: [/permission denied to drop role/])
+    describe result do
+      its('setup_errors') { should be_empty }
+      its('probe_errors') { should be_empty }
+      its('cleanup_errors') { should be_empty }
+      its('audit_errors') { should be_empty }
     end
   else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
+    describe 'PostgreSQL audit log directory' do
+      skip "Audit log evidence is unavailable at #{input('pg_audit_log_dir')}. Verify the configured log destination and review this control manually."
     end
   end
 end
