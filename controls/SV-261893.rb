@@ -1,6 +1,6 @@
 control 'SV-261893' do
   title 'PostgreSQL, when using PKI-based authentication, must validate certificates by performing RFC 5280-compliant certification path validation.'
-  desc "The DOD standard for authentication is DOD-approved PKI certificates.
+  desc "The #{input('org_name')[:acronym]} standard for authentication is #{input('org_name')[:acronym]}-approved PKI certificates.
 
 A certificate's certification path is the path from the end entity certificate to a trusted root certification authority (CA). Certification path validation is necessary for a relying party to make an informed decision regarding acceptance of an end entity certificate. Certification path validation includes checks such as certificate issuer trust, time validity and revocation status for each certificate in the certification path. Revocation status information for CA and subject certificates in a certification path is commonly provided via certificate revocation lists (CRLs) or online certificate status protocol (OCSP) responses.
 
@@ -75,24 +75,24 @@ $ sudo systemctl reload postgresql-${PGVER?})
   tag cci: ['CCI-000185']
   tag nist: ['IA-5 (2) (a)', 'IA-5 (2) (b) (1)']
 
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
   ssl_crl_file_query = sql.query('SHOW ssl_crl_file;', [input('pg_db')])
 
   describe ssl_crl_file_query do
-    its('output') { should match(/^#{input('pg_data_dir')}root\.crl$/) }
+    its('exit_status') { should eq 0 }
+    its('output') { should_not eq '' }
   end
 
   ssl_crl_file = ssl_crl_file_query.output
 
-  if ssl_crl_file.empty?
-    ssl_crl_file = "#{input('pg_data_dir')}/root.crl"
-  elsif File.dirname(ssl_crl_file) == '.'
-    ssl_crl_file = "#{input('pg_data_dir')}/#{ssl_crl_file}"
-  end
-
-  describe file(ssl_crl_file) do
-    it { should be_file }
+  # PostgreSQL permits either an absolute filename or a path relative to PGDATA.
+  # An unset CRL remains a finding; do not substitute a file it is not using.
+  if ssl_crl_file_query.exit_status == 0 && !ssl_crl_file.empty?
+    ssl_crl_path = File.expand_path(ssl_crl_file, input('pg_data_dir'))
+    describe file(ssl_crl_path) do
+      it { should be_file }
+    end
   end
 
   describe.one do

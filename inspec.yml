@@ -94,6 +94,13 @@ inputs:
     value: "stig"
     required: true
 
+  - name: pg_object_owners
+    description: "Additional authorized database object-owner roles; pg_owner and pg_superusers are already authorized"
+    type: array
+    value: []
+    required: false
+    sensitive: false
+
   - name: pg_object_granted_privileges
     description: "Privileges that should be granted to a role for a database object"
     type: string

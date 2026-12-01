@@ -38,26 +38,30 @@ APPENDIX-C for instructions on enabling logging.'
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query('DROP ROLE IF EXISTS bob; CREATE ROLE bob; CREATE TABLE test(id INT);', [input('pg_db')]) do
-      its('output') { should match(/CREATE TABLE/) }
-    end
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  marker = postgres_audit_identifier('SV-261943')
+  role = "#{marker}_role"
+  table = "#{marker}_table"
+  audit = postgres_audit_probe(
+    'SV-261943', sql, marker,
+    setup: [
+      ["CREATE ROLE #{role} NOLOGIN;", /CREATE ROLE/],
+      ["CREATE TABLE #{table}(id INT);", /CREATE TABLE/]
+    ],
+    probes: [
+      ["SET ROLE #{role}; GRANT ALL PRIVILEGES ON #{table} TO #{role};", /ERROR:\s+permission denied for (relation|table) #{table}/, false]
+    ],
+    cleanup: [
+      ["DROP TABLE IF EXISTS #{table};", /DROP TABLE/],
+      ["DROP ROLE IF EXISTS #{role};", /DROP ROLE/]
+    ],
+    audit_patterns: [/permission denied for (relation|table) #{table}/]
+  )
 
-    describe sql.query('SET ROLE bob; GRANT ALL PRIVILEGES ON test TO bob;', [input('pg_db')]) do
-      its('output') { should match(/ERROR:\s+permission denied for (relation|table) test/) }
-    end
-
-    describe command("grep -r \"permission denied for relation\\|table test\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*permission denied for (relation|table) test.*$/) }
-    end
-
-    describe sql.query('DROP ROLE bob; DROP TABLE "test" CASCADE', [input('pg_db')]) do
-      its('output') { should match(/DROP/) }
-    end
-  else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
-    end
+  describe audit do
+    its('setup_errors') { should be_empty }
+    its('probe_errors') { should be_empty }
+    its('cleanup_errors') { should be_empty }
+    its('audit_errors') { should be_empty }
   end
 end

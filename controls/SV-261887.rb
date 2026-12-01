@@ -36,14 +36,13 @@ $ sudo apt-get remove <package_name>'
   tag cci: ['CCI-000381']
   tag nist: ['CM-7 a']
 
-
   expected = input('approved_packages')
   actual = packages(/postgres/).names
 
   failing = actual - expected
 
-  describe "The list of Postgres packages that were not in the allowlist" do
-    subject {failing}
-    it {should be_empty}
+  describe 'The list of Postgres packages that were not in the allowlist' do
+    subject { failing }
+    it { should be_empty }
   end
 end

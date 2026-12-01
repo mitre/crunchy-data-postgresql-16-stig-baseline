@@ -57,27 +57,29 @@ All denials are logged by default if logging is enabled. To ensure logging is en
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query('CREATE ROLE fooaudit; SET ROLE fooaudit; CREATE ROLE fooauditbad SUPERUSER;', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
-
-    describe command("grep -r \"must be superuser to create superusers\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*must be superuser to create superusers.*$/) }
-    end
-
-    describe sql.query('CREATE ROLE fooauditbad CREATEDB; CREATE ROLE fooauditbad CREATEROLE;', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
-
-    describe command("grep -r \"permission denied to create role\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*permission denied to create role.*$/) }
+  if directory(input('pg_audit_log_dir')).exist?
+    marker = postgres_audit_identifier('SV-261959')
+    victim = "#{marker}_victim"
+    result = postgres_audit_probe('SV-261959', sql, marker,
+                                  setup: [["CREATE ROLE #{marker};", /CREATE ROLE/]],
+                                  probes: [["SET ROLE #{marker}; CREATE ROLE #{victim} SUPERUSER;", /ERROR:\s+(?:must be superuser to create superusers|permission denied to create role)/, false],
+                                           ["SET ROLE #{marker}; CREATE ROLE #{victim} CREATEDB;", /ERROR:\s+permission denied to create role/, false],
+                                           ["SET ROLE #{marker}; CREATE ROLE #{victim} CREATEROLE;", /ERROR:\s+permission denied to create role/, false]],
+                                  cleanup: [["DROP ROLE IF EXISTS #{victim};", /DROP ROLE/], ["DROP ROLE IF EXISTS #{marker};", /DROP ROLE/]],
+                                  audit_patterns: [/#{marker}_1[\s\S]*(?:must be superuser to create superusers|permission denied to create role)/,
+                                                   /#{marker}_2[\s\S]*permission denied to create role/,
+                                                   /#{marker}_3[\s\S]*permission denied to create role/])
+    describe result do
+      its('setup_errors') { should be_empty }
+      its('probe_errors') { should be_empty }
+      its('cleanup_errors') { should be_empty }
+      its('audit_errors') { should be_empty }
     end
   else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
+    describe 'PostgreSQL audit log directory' do
+      skip "Audit log evidence is unavailable at #{input('pg_audit_log_dir')}. Verify the configured log destination and review this control manually."
     end
   end
 end

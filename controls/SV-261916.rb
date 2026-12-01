@@ -37,47 +37,23 @@ $ psql -c "ALTER FUNCTION <function_name> SECURITY INVOKER"'
   tag cci: ['CCI-002233']
   tag nist: ['AC-6 (8)']
 
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
-  pg_db = input('pg_db')
-
-  security_definer_sql = 'SELECT nspname, proname, prosecdef ' \
-                         'FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid ' \
-                         "JOIN pg_roles a ON a.oid = p.proowner WHERE prosecdef = 't';"
-
-  databases_sql = "SELECT datname FROM pg_catalog.pg_database where datname = '#{pg_db}';"
-  databases_query = sql.query(databases_sql, [pg_db])
-  databases = databases_query.lines
-
-  # User-specified list of allowed privilege escalation functions
-  # Setting value: [] ensures the control won’t crash if privilege_escalation_functions isn’t defined at all.
-  allowed_functions = input('privilege_escalation_functions', value: [])
-
-  databases.each do |database|
-    connection_error = "FATAL:\\s+database \"#{database}\" is not currently " \
-                       'accepting connections'
-    connection_error_regex = Regexp.new(connection_error)
-
-    sql_result = sql.query(security_definer_sql, [database])
-
-    describe.one do
-      # Case 1: No allowed functions specified → ensure no privilege escalation functions are returned
-      if allowed_functions.empty?
-        describe "SQL query result for database '#{database}'" do
-          it 'should not return any privilege escalation functions (OK)' do
-            expect(sql_result.lines.map(&:strip)).to be_empty.or match(connection_error_regex)
-          end
-        end
-      else
-        # Case 2: Validate returned functions against the allowed list
-        returned_functions = sql_result.lines.map { |line| line.split('|')[1].strip } # Extract function names
-        returned_functions.each do |function_name|
-          describe "Function '#{function_name}'" do
-            it 'should be in the list of allowed privilege escalation functions (Trusted)' do
-              expect(function_name).to be_in(allowed_functions)
-            end
-          end
-        end
-      end
-    end
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  allowed_functions = pg_sql_list(input('privilege_escalation_functions', value: []))
+  # An extension being installed does not itself authorize its elevated code.
+  # Keep undocumented functions as findings; accept qualified names/signatures
+  # as well as existing bare-name input entries for backwards compatibility.
+  unauthorized_functions_sql = <<~SQL
+    SELECT n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid),
+           p.prosecdef, pg_catalog.pg_get_userbyid(p.proowner), p.proconfig
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE (p.prosecdef OR p.proconfig IS NOT NULL)
+      AND p.proname NOT IN (#{allowed_functions})
+      AND n.nspname || '.' || p.proname NOT IN (#{allowed_functions})
+      AND n.nspname || '.' || p.proname || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')' NOT IN (#{allowed_functions});
+  SQL
+  describe sql.query(unauthorized_functions_sql, [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+    its('output') { should eq '' }
   end
 end

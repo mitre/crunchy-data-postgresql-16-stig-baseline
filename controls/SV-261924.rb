@@ -43,65 +43,56 @@ $ psql -c "REVOKE ALL PRIVILEGES ON <table> FROM <role_name>"'
   tag cci: ['CCI-001813']
   tag nist: ['CM-5 (1)', 'CM-5 (1) (a)']
 
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
-
-  roles_sql = 'SELECT r.rolname FROM pg_catalog.pg_roles r;'
-  roles_query = sql.query(roles_sql, [input('pg_db')])
-  roles = roles_query.lines
-
-  roles.each do |role|
-    next if input('pg_superusers').include?(role)
-
-    superuser_sql = 'SELECT r.rolsuper FROM pg_catalog.pg_roles r ' \
-                    "WHERE r.rolname = '#{role}';"
-
-    describe sql.query(superuser_sql, [input('pg_db')]) do
-      its('output') { should_not eq 't' }
-    end
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  authorized_superusers = pg_sql_list(input('pg_superusers'))
+  unauthorized_superusers = "SELECT rolname FROM pg_catalog.pg_roles WHERE rolsuper AND rolname NOT IN (#{authorized_superusers});"
+  describe sql.query(unauthorized_superusers, [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+    its('output') { should eq '' }
   end
 
-  authorized_owners = input('pg_superusers')
-  owners = authorized_owners.join('|')
+  owners = pg_sql_list(pg_authorized_object_owners)
+  database_acl_sql = <<~SQL
+    SELECT d.datname, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END,
+           a.privilege_type
+    FROM pg_catalog.pg_database d
+    CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) a
+    WHERE NOT d.datistemplate
+      AND NOT (
+        pg_catalog.pg_get_userbyid(a.grantee) IN (#{owners})
+        OR (a.grantee = 0 AND a.privilege_type IN ('CONNECT', 'TEMPORARY'))
+      );
+  SQL
+  describe sql.query(database_acl_sql, [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+    its('output') { should eq '' }
+  end
 
-  database_granted_privileges = 'CTc'
-  database_public_privileges = 'Tc'
-  database_acl = "^((((#{owners})=[#{database_granted_privileges}]+|" \
-                 "=[#{database_public_privileges}]+)/\\w+,?)+|)\\|"
-  database_acl_regex = Regexp.new(database_acl)
+  databases = sql.query('SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate AND datallowconn;', [input('pg_db')])
+  describe databases do
+    its('exit_status') { should eq 0 }
+    its('lines') { should_not be_empty }
+  end
 
-  schema_granted_privileges = 'UC'
-  schema_public_privileges = 'U'
-  schema_acl = "^((((#{owners})=[#{schema_granted_privileges}]+|" \
-               "=[#{schema_public_privileges}]+)/\\w+,?)+|)\\|"
-  schema_acl_regex = Regexp.new(schema_acl)
-
-  databases_sql = 'SELECT datname FROM pg_catalog.pg_database where not datistemplate;'
-  databases_query = sql.query(databases_sql, [input('pg_db')])
-  databases = databases_query.lines
-
-  databases.each do |database|
-    datacl_sql = "SELECT pg_catalog.array_to_string(datacl, E','), datname " \
-                 "FROM pg_catalog.pg_database WHERE datname = '#{database}';"
-
-    describe sql.query(datacl_sql, [input('pg_db')]) do
-      its('output') { should match database_acl_regex }
-    end
-
-    schemas_sql = 'SELECT n.nspname, FROM pg_catalog.pg_namespace n ' \
-                  "WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema';"
-    schemas_query = sql.query(schemas_sql, [database])
-    # Handle connection disabled on database
-    next unless schemas_query.methods.include?(:output)
-
-    schemas = schemas_query.lines
-
-    schemas.each do |schema|
-      nspacl_sql = "SELECT pg_catalog.array_to_string(n.nspacl, E','), " \
-                   'n.nspname FROM pg_catalog.pg_namespace n ' \
-                   "WHERE n.nspname = '#{schema}';"
-
-      describe sql.query(nspacl_sql) do
-        its('output') { should match schema_acl_regex }
+  if databases.exit_status.zero?
+    databases.lines.each do |database|
+      grantee = pg_effective_owner_sql('a.grantee')
+      # Query schemas and privileges together, in the database being inspected.
+      # A failed query must never become a list of supposed schema names.
+      schema_acl_sql = <<~SQL
+        SELECT n.nspname, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END,
+               a.privilege_type
+        FROM pg_catalog.pg_namespace n
+        CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a
+        WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+          AND NOT (
+            #{grantee} IN (#{owners})
+            OR (a.grantee = 0 AND a.privilege_type = 'USAGE')
+          );
+      SQL
+      describe sql.query(schema_acl_sql, [database]) do
+        its('exit_status') { should eq 0 }
+        its('output') { should eq '' }
       end
     end
   end

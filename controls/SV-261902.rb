@@ -47,34 +47,48 @@ database administrator account(s) must not be granted to anyone without official
   tag cci: ['CCI-001084']
   tag nist: ['SC-3']
 
-  exceptions = input('pg_object_exceptions').map { |e| "'#{e}'" }.join(',').to_s
-  object_acl = "^(((#{input('pg_owner')}=[#{input('pg_object_granted_privileges')}]+|" \
-               "=[#{input('pg_object_public_privileges')}]+)\\/\\w+,?)+|)$"
-  schemas = %w[pg_catalog information_schema]
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  # Authorization to own application objects does not grant access to the
+  # security catalogs. Keep this boundary limited to database administrators.
+  owners = pg_sql_list(([input('pg_owner')] + input('pg_superusers')).uniq)
+  public_privileges = pg_sql_list(pg_acl_privileges(input('pg_object_public_privileges')))
+  owner_privileges = pg_sql_list(pg_acl_privileges(input('pg_object_granted_privileges')))
+  exceptions = input('pg_object_exceptions')
+  exception_clause = exceptions.empty? ? '' : "AND c.relname NOT IN (#{pg_sql_list(exceptions)})"
+  grantee = pg_effective_owner_sql('acl.grantee')
 
-  schemas.each do |schema|
-    objects_sql = 'SELECT n.nspname, c.relname, c.relkind, ' \
-                  "pg_catalog.array_to_string(c.relacl, E',') FROM pg_catalog.pg_class c " \
-                  'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
-                  "WHERE c.relkind IN ('r', 'v', 'm', 'S', 'f') " \
-                  "AND n.nspname ~ '^(#{schema})$' " \
-                  "AND pg_catalog.array_to_string(c.relacl, E',') !~ '#{object_acl}' " \
-                  "AND c.relname NOT IN (#{exceptions});"
+  unauthorized_acl_sql = <<~SQL
+    SELECT n.nspname, c.relname, c.relkind,
+           CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(acl.grantee) END,
+           acl.privilege_type
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    CROSS JOIN LATERAL pg_catalog.aclexplode(
+      COALESCE(c.relacl, pg_catalog.acldefault(CASE WHEN c.relkind = 'S' THEN 'S'::"char" ELSE 'r'::"char" END, c.relowner))
+    ) acl
+    WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+      AND n.nspname IN ('pg_catalog', 'information_schema')
+      #{exception_clause}
+      AND NOT (
+        (#{grantee} IN (#{owners}) AND acl.privilege_type IN (#{owner_privileges}))
+        OR (acl.grantee = 0 AND acl.privilege_type IN (#{public_privileges}))
+      );
+  SQL
+  describe sql.query(unauthorized_acl_sql, [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+    its('output') { should eq '' }
+  end
 
-    describe sql.query(objects_sql, [input('pg_db')]) do
-      its('output') { should eq '' }
-    end
-
-    functions_sql = 'SELECT n.nspname, p.proname, ' \
-                    'pg_catalog.pg_get_userbyid(n.nspowner) ' \
-                    'FROM pg_catalog.pg_proc p ' \
-                    'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace ' \
-                    "WHERE n.nspname ~ '^(#{schema})$' " \
-                    "AND pg_catalog.pg_get_userbyid(n.nspowner) <> '#{input('pg_owner')}';"
-
-    describe sql.query(functions_sql, [input('pg_db')]) do
-      its('output') { should eq '' }
-    end
+  function_owner = pg_effective_owner_sql('p.proowner')
+  functions_sql = <<~SQL
+    SELECT n.nspname, p.proname, #{function_owner}
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname IN ('pg_catalog', 'information_schema')
+      AND #{function_owner} NOT IN (#{owners});
+  SQL
+  describe sql.query(functions_sql, [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+    its('output') { should eq '' }
   end
 end

@@ -49,39 +49,37 @@ $ sudo systemctl reload postgresql-${PGVER?}"
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query("CREATE TABLE stig_test(id INT); ALTER TABLE stig_test ENABLE ROW LEVEL SECURITY; CREATE POLICY lock_table ON stig_test USING ('postgres' = current_user); DROP POLICY lock_table ON stig_test; ALTER TABLE stig_test DISABLE ROW LEVEL SECURITY; DROP TABLE stig_test;", [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
-
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*CREATE TABLE,,,CREATE TABLE stig_test.*$/) }
-    end
-
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*ALTER TABLE stig_test ENABLE ROW LEVEL SECURITY.*$/) }
-    end
-
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*CREATE POLICY lock_table ON stig_test.*$/) }
-    end
-
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*DROP POLICY lock_table ON stig_test.*$/) }
-    end
-
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*ALTER TABLE stig_test DISABLE ROW LEVEL SECURITY.*$/) }
-    end
-
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*DROP TABLE stig_test.*$/) }
+  if directory(input('pg_audit_log_dir')).exist?
+    marker = postgres_audit_identifier('SV-261952')
+    table = "#{marker}_table"
+    policy = "#{marker}_policy"
+    result = postgres_audit_probe('SV-261952', sql, marker,
+                                  setup: [["CREATE TABLE #{table}(id int);", /CREATE TABLE/]],
+                                  probes: [["ALTER TABLE #{table} ENABLE ROW LEVEL SECURITY;", /ALTER TABLE/, true],
+                                           ["CREATE POLICY #{policy} ON #{table} USING (false);", /CREATE POLICY/, true],
+                                           ["DROP POLICY #{policy} ON #{table};", /DROP POLICY/, true],
+                                           ["ALTER TABLE #{table} DISABLE ROW LEVEL SECURITY;", /ALTER TABLE/, true],
+                                           ["DROP TABLE #{table};", /DROP TABLE/, true]],
+                                  cleanup: [["DROP TABLE IF EXISTS #{table};", /DROP TABLE/]],
+                                  # pgAudit with its extension installed includes object type/name columns.
+                                  # Match the operation and unique object, not a fixed number of CSV fields.
+                                  audit_patterns: [/AUDIT:.*CREATE TABLE[^\r\n]*#{table}/,
+                                                   /AUDIT:.*ALTER TABLE #{table} ENABLE ROW LEVEL SECURITY/,
+                                                   /AUDIT:.*CREATE POLICY #{policy} ON #{table}/,
+                                                   /AUDIT:.*DROP POLICY #{policy} ON #{table}/,
+                                                   /AUDIT:.*ALTER TABLE #{table} DISABLE ROW LEVEL SECURITY/,
+                                                   /AUDIT:.*DROP TABLE #{table}/])
+    describe result do
+      its('setup_errors') { should be_empty }
+      its('probe_errors') { should be_empty }
+      its('cleanup_errors') { should be_empty }
+      its('audit_errors') { should be_empty }
     end
   else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
+    describe 'PostgreSQL audit log directory' do
+      skip "Audit log evidence is unavailable at #{input('pg_audit_log_dir')}. Verify the configured log destination and review this control manually."
     end
   end
 end
