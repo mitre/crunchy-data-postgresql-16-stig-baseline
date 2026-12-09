@@ -1,3 +1,5 @@
+require 'shellwords'
+
 control 'SV-261880' do
   title 'PostgreSQL must protect its audit features from unauthorized removal.'
   desc 'Protecting audit data also includes identifying and protecting the tools used to view and manipulate log data. Therefore, protecting audit tools is necessary to prevent unauthorized operation on audit data.
@@ -60,23 +62,19 @@ $ sudo chown -R root:root /usr/pgsql-${PGVER?}'
   describe directory(input('pg_data_dir')) do
     it { should be_owned_by input('pg_owner') }
     it { should be_grouped_into input('pg_group') }
+    its('mode') { should cmp '0700' }
   end
 
-  describe command("find #{input('pg_data_dir')} ! -user #{input('pg_owner')} | wc -l") do
-    its('stdout') { should cmp 0 }
-  end
+  data_dir = Shellwords.escape(input('pg_data_dir'))
+  owner = Shellwords.escape(input('pg_owner'))
+  group = Shellwords.escape(input('pg_group'))
 
-  describe command("find #{input('pg_data_dir')} ! -group #{input('pg_group')} | wc -l") do
-    its('stdout') { should cmp 0 }
-  end
-
-  # NOTE: this accounts for stig-postgresql.conf, hba_conf, pg_ident
-  describe command('find /var/lib/pgsql/9.5/data/ ! -perm 600 -type f | wc -l') do
-    its('stdout.strip') { should be <= '3' }
-  end
-
-  describe command('find /var/lib/pgsql/9.5/data/ ! -perm 700 -type d | wc -l') do
-    its('stdout.strip') { should cmp '0' }
+  # Inspect the configured PGDATA. A failed find must not look like zero findings.
+  ["! -user #{owner}", "! -group #{group}", '-type f ! -perm 0600', '-type d ! -perm 0700'].each do |condition|
+    describe command("find #{data_dir} #{condition} -print") do
+      its('exit_status') { should eq 0 }
+      its('stdout') { should eq '' }
+    end
   end
 
   input('pg_shared_dirs').each do |dir|

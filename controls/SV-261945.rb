@@ -40,19 +40,27 @@ All denials are logged by default if logging is enabled. To ensure logging is en
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query('CREATE ROLE fooaudit; CREATE TABLE fooaudittest (id int); SET ROLE fooaudit; GRANT ALL PRIVILEGES ON fooaudittest TO fooaudit; DROP TABLE IF EXISTS fooaudittest;', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
-
-    describe command("grep -r \"permission denied for relation\\|table\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*pg_authid.*$/) }
+  if directory(input('pg_audit_log_dir')).exist?
+    marker = postgres_audit_identifier('SV-261945')
+    table = "#{marker}_table"
+    result = postgres_audit_probe('SV-261945', sql, marker,
+                                  setup: [["CREATE ROLE #{marker};", /CREATE ROLE/], ["CREATE TABLE #{table}(id int);", /CREATE TABLE/]],
+                                  probes: [["SET ROLE #{marker}; GRANT ALL PRIVILEGES ON #{table} TO #{marker};", /ERROR:\s+permission denied for (?:table|relation) #{table}/, false],
+                                           ["SET ROLE #{marker}; REVOKE ALL PRIVILEGES ON #{table} FROM #{marker};", /ERROR:\s+permission denied for (?:table|relation) #{table}/, false]],
+                                  cleanup: [["DROP TABLE IF EXISTS #{table};", /DROP TABLE/], ["DROP ROLE IF EXISTS #{marker};", /DROP ROLE/]],
+                                  audit_patterns: [/#{marker}_1[\s\S]*permission denied for (?:table|relation) #{table}/,
+                                                   /#{marker}_2[\s\S]*permission denied for (?:table|relation) #{table}/])
+    describe result do
+      its('setup_errors') { should be_empty }
+      its('probe_errors') { should be_empty }
+      its('cleanup_errors') { should be_empty }
+      its('audit_errors') { should be_empty }
     end
   else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
+    describe 'PostgreSQL audit log directory' do
+      skip "Audit log evidence is unavailable at #{input('pg_audit_log_dir')}. Verify the configured log destination and review this control manually."
     end
   end
 end

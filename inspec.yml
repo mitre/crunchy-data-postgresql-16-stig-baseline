@@ -7,7 +7,7 @@ license: Apache-2.0
 summary: InSpec profile aligned to STIG Guidance for Crunchy Data Postgres 16
   Security Technical Implementation Guide
 description: null
-version: 1.1.1
+version: 1.3.0
 supports: []
 depends: []
 inspec_version: ">= 4.0"
@@ -93,6 +93,13 @@ inputs:
     type: string
     value: "stig"
     required: true
+
+  - name: pg_object_owners
+    description: "Additional authorized database object-owner roles; pg_owner and pg_superusers are already authorized"
+    type: array
+    value: []
+    required: false
+    sensitive: false
 
   - name: pg_object_granted_privileges
     description: "Privileges that should be granted to a role for a database object"

@@ -86,74 +86,96 @@ $ sudo systemctl reload postgresql-${PGVER?})
   tag cci: ['CCI-000134']
   tag nist: ['AU-3', 'AU-3 e']
 
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('DROP TABLE IF EXISTS stig_test;', [input('pg_db')]) do
-    its('output') { should eq 'DROP TABLE' }
+  marker = postgres_audit_identifier('SV-261870')
+  table = "#{marker}_table"
+  role = "#{marker}_role"
+  audit = postgres_audit_probe(
+    'audit event outcomes', sql, marker,
+    setup: [
+      ["CREATE TABLE #{table}(id INT);", /CREATE TABLE/],
+      ["CREATE ROLE #{role} NOLOGIN;", /CREATE ROLE/]
+    ],
+    probes: [
+      ["INSERT INTO #{table}(id) VALUES (0);", /INSERT 0 1/, true],
+      ["ALTER TABLE #{table} ADD COLUMN name text;", /ALTER TABLE/, true],
+      ["UPDATE #{table} SET id = 1 WHERE id = 0;", /UPDATE 1/, true],
+      ["SET ROLE #{role}; INSERT INTO #{table}(id) VALUES (1);", /ERROR:\s+permission denied for (relation|table) #{table}/, false],
+      ["SET ROLE #{role}; ALTER TABLE #{table} DROP COLUMN name;", /ERROR:\s+must be owner of (relation|table) #{table}/, false],
+      ["SET ROLE #{role}; UPDATE #{table} SET id = 0 WHERE id = 1;", /ERROR:\s+permission denied for (relation|table) #{table}/, false]
+    ],
+    cleanup: [
+      ["DROP TABLE IF EXISTS #{table};", /DROP TABLE/],
+      ["DROP ROLE IF EXISTS #{role};", /DROP ROLE/]
+    ],
+    audit_patterns: [
+      /AUDIT:.*CREATE TABLE.*#{table}/,
+      /AUDIT:.*INSERT.*#{table}/,
+      /AUDIT:.*ALTER TABLE.*#{table}/,
+      /AUDIT:.*UPDATE.*#{table}/,
+      /permission denied for (relation|table) #{table}/,
+      /must be owner of (relation|table) #{table}/,
+      /AUDIT:.*DROP TABLE.*#{table}/
+    ]
+  )
+
+  describe audit do
+    its('setup_errors') { should be_empty }
+    its('probe_errors') { should be_empty }
+    its('cleanup_errors') { should be_empty }
+    its('audit_errors') { should be_empty }
   end
 
-  describe sql.query('CREATE TABLE stig_test(id INT);', [input('pg_db')]) do
-    its('output') { should eq 'CREATE TABLE' }
-  end
-
-  describe sql.query('INSERT INTO stig_test(id) VALUES (0);', [input('pg_db')]) do
-    its('output') { should eq 'INSERT 0 1' }
-  end
-
-  describe sql.query('ALTER TABLE stig_test ADD COLUMN name text;', [input('pg_db')]) do
-    its('output') { should eq 'ALTER TABLE' }
-  end
-
-  describe sql.query('UPDATE stig_test SET id = 1 WHERE id = 0;', [input('pg_db')]) do
-    its('output') { should eq 'UPDATE 1' }
-  end
-
-  describe sql.query('show pgaudit.log_catalog') do
+  describe sql.query('show pgaudit.log_catalog', [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
     its('output') { should_not match(/off|false/i) }
   end
 
-  describe sql.query('show pgaudit.log_level') do
+  describe sql.query('show pgaudit.log_level', [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
     its('output') { should eq 'log' }
   end
 
-  describe sql.query('show pgaudit.log_parameter') do
+  describe sql.query('show pgaudit.log_parameter', [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
     its('output') { should_not match(/off|false/i) }
   end
 
-  describe sql.query('show pgaudit.log_statement_once') do
+  describe sql.query('show pgaudit.log_statement_once', [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
     its('output') { should eq 'off' }
   end
 
-  describe sql.query('show pgaudit.log') do
-    its('output') { should eq 'ddl, read, role, write, function, misc, misc_set' }
+  audit_classes = sql.query('SHOW pgaudit.log;', [input('pg_db')])
+  describe audit_classes do
+    its('exit_status') { should eq 0 }
   end
 
-  describe sql.query('CREATE ROLE foostigtest LOGIN CONNECTION LIMIT 100;') do
-    its('output') { should eq 'CREATE ROLE' }
+  # pgAudit accepts a class set: order is immaterial, "all" enables every class,
+  # and a leading minus excludes a class. Require each class in the STIG fix.
+  configured_classes = audit_classes.output.downcase.split(',').map(&:strip)
+  all_classes = %w[ddl read role write function misc misc_set]
+  enabled_classes = configured_classes.include?('all') ? all_classes : configured_classes
+  excluded_classes = configured_classes.grep(/\A-/).flat_map do |name|
+    name == '-all' ? all_classes : name.delete_prefix('-')
+  end
+  enabled_classes -= excluded_classes
+  %w[ddl role read write].each do |required_class|
+    describe "Enabled pgAudit class #{required_class}" do
+      subject { enabled_classes }
+      it { should include required_class }
+    end
   end
 
-  describe sql.query('SET ROLE foostigtest; INSERT INTO stig_test(id) VALUES (1);', [input('pg_db')]) do
-    its('output') { should match(/\n(\[sudo\] password for .*: |)ERROR:  permission denied for (relation|table) stig_test/) }
+  # SHOW includes postgresql.auto.conf, include files, and database/role overrides.
+  describe sql.query('SHOW log_error_verbosity;', [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+    its('output') { should eq 'default' }
   end
 
-  describe sql.query('SET ROLE foostigtest; ALTER TABLE stig_test DROP COLUMN name;', [input('pg_db')]) do
-    its('output') { should match(/\n(\[sudo\] password for .*: |)ERROR:  must be owner of (relation|table) stig_test/) }
-  end
-
-  describe sql.query('SET ROLE foostigtest; UPDATE stig_test SET id = 0 WHERE id = 1;', [input('pg_db')]) do
-    its('output') { should match(/\n(\[sudo\] password for .*: |)ERROR:  permission denied for (relation|table) stig_test/) }
-  end
-
-  describe sql.query('DROP TABLE stig_test;', [input('pg_db')]) do
-    its('output') { should eq 'DROP TABLE' }
-  end
-
-  describe sql.query('DROP ROLE foostigtest') do
-    its('output') { should eq 'DROP ROLE' }
-  end
-
-  describe postgres_conf(input('pg_conf_file')) do
-    its('log_error_verbosity') { should eq 'default' }
-    its('log_duration') { should eq 'on' }
+  describe sql.query('SHOW log_duration;', [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+    its('output') { should eq 'on' }
   end
 end

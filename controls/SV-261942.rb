@@ -57,23 +57,27 @@ $ sudo systemctl reload postgresql-${PGVER?}"
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query('CREATE ROLE fooaudit; GRANT CONNECT ON DATABASE postgres TO fooaudit; REVOKE CONNECT ON DATABASE postgres FROM fooaudit;', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
-
-    describe command("grep -r \"GRANT CONNECT ON DATABASE postgres TO\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*fooaudit.*$/) }
-    end
-
-    describe command("grep -r \"REVOKE CONNECT ON DATABASE postgres FROM\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*fooaudit.*$/) }
+  if directory(input('pg_audit_log_dir')).exist?
+    marker = postgres_audit_identifier('SV-261942')
+    database = %("#{input('pg_db').gsub('"', '""')}")
+    result = postgres_audit_probe('SV-261942', sql, marker,
+                                  setup: [["CREATE ROLE #{marker};", /CREATE ROLE/]],
+                                  probes: [["GRANT CONNECT ON DATABASE #{database} TO #{marker};", /GRANT/, true],
+                                           ["REVOKE CONNECT ON DATABASE #{database} FROM #{marker};", /REVOKE/, true]],
+                                  cleanup: [["DROP ROLE IF EXISTS #{marker};", /DROP ROLE/]],
+                                  audit_patterns: [/AUDIT:.*GRANT CONNECT ON DATABASE .* TO #{marker}/,
+                                                   /AUDIT:.*REVOKE CONNECT ON DATABASE .* FROM #{marker}/])
+    describe result do
+      its('setup_errors') { should be_empty }
+      its('probe_errors') { should be_empty }
+      its('cleanup_errors') { should be_empty }
+      its('audit_errors') { should be_empty }
     end
   else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
+    describe 'PostgreSQL audit log directory' do
+      skip "Audit log evidence is unavailable at #{input('pg_audit_log_dir')}. Verify the configured log destination and review this control manually."
     end
   end
 end
