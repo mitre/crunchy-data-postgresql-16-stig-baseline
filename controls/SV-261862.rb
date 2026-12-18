@@ -1,3 +1,5 @@
+require 'shellwords'
+
 control 'SV-261862' do
   title 'PostgreSQL must allow only the information system security manager (ISSM), or individuals or roles appointed by the ISSM, to select which events are to be audited.'
   desc "Without the capability to restrict which roles and individuals can select which events are audited,
@@ -46,25 +48,45 @@ $ chmod 600 ${PGDATA?}/postgresql.conf"
   tag cci: ['CCI-000171']
   tag nist: ['AU-12 b']
 
-  describe directory(input('pg_data_dir')) do
+  data_dir = directory(input('pg_data_dir'))
+  describe data_dir do
     it { should be_directory }
     it { should be_owned_by input('pg_owner') }
     its('mode') { should cmp '0700' }
   end
 
+  # The directory owner is checked above. Its contents must have the same owner.
+  if data_dir.directory?
+    path = input('pg_data_dir')
+    path = "./#{path}" if path.start_with?('-')
+    describe command("find -H #{Shellwords.escape(path)} ! -user #{data_dir.uid} -print") do
+      its('exit_status') { should eq 0 }
+      its('stdout') { should eq '' }
+    end
+  end
+
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
   roles_sql = 'SELECT r.rolname FROM pg_catalog.pg_roles r;'
-  roles_query = sql.query(roles_sql, [input('pg_db')])
+  connected = begin
+    roles_query = sql.query(roles_sql, [input('pg_db')])
+    roles_query.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
   roles = roles_query.lines
 
   roles.each do |role|
     next if input('pg_superusers').include?(role)
 
     superuser_sql = 'SELECT r.rolsuper FROM pg_catalog.pg_roles r ' \
-                    "WHERE r.rolname = '#{role}';"
+                    "WHERE r.rolname = '#{role.gsub("'", "''")}';"
 
     describe sql.query(superuser_sql, [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
       its('output') { should_not eq 't' }
     end
   end

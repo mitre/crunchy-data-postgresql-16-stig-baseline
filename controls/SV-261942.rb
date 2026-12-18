@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261942' do
   title 'PostgreSQL must generate audit records when privileges/permissions are added.'
   desc 'Changes in the permissions, privileges, and roles granted to users and roles must be tracked. Without an audit trail, unauthorized elevation or restriction of privileges could go undetected. Elevated privileges give users access to information and functionality that they should not have; restricted privileges wrongly deny access to authorized users.
@@ -58,22 +61,43 @@ $ sudo systemctl reload postgresql-${PGVER?}"
   tag nist: ['AU-12 c']
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query('CREATE ROLE fooaudit; GRANT CONNECT ON DATABASE postgres TO fooaudit; REVOKE CONNECT ON DATABASE postgres FROM fooaudit;', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
 
-    describe command("grep -r \"GRANT CONNECT ON DATABASE postgres TO\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*fooaudit.*$/) }
-    end
+  marker = "saf_261942_#{SecureRandom.hex(6)}"
+  database = %("#{input('pg_db').gsub('"', '""')}")
+  setup = sql.query("CREATE ROLE #{marker};", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
 
-    describe command("grep -r \"REVOKE CONNECT ON DATABASE postgres FROM\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*fooaudit.*$/) }
+  # Roll back the grant even if the revoke fails, so the test role can be dropped.
+  begin
+    changes = "BEGIN; GRANT CONNECT ON DATABASE #{database} TO #{marker}; " \
+              "REVOKE CONNECT ON DATABASE #{database} FROM #{marker}; ROLLBACK;"
+    describe sql.query(changes, [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
     end
-  else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
+  ensure
+    describe sql.query("DROP ROLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
     end
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/AUDIT: SESSION,\d+,\d+,ROLE,GRANT,.*TO #{marker}/) }
+    its('stdout') { should match(/AUDIT: SESSION,\d+,\d+,ROLE,REVOKE,.*FROM #{marker}/) }
   end
 end

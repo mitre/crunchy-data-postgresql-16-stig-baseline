@@ -1,3 +1,5 @@
+require 'cgi'
+
 control 'SV-261914' do
   title 'PostgreSQL must enforce discretionary access control policies, as defined by the data owner, over
 	defined subjects and objects.'
@@ -68,98 +70,44 @@ $ psql -c "REVOKE CREATE ON SCHEMA test FROM bob")
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  databases_sql = "SELECT datname FROM pg_catalog.pg_database where datname = '#{input('pg_db')}';"
-  databases_query = sql.query(databases_sql, [input('pg_db')])
-  databases = databases_query.lines
-  types = %w[t s v] # tables, sequences views
+  databases_sql = 'SELECT pg_catalog.pg_get_userbyid(datdba), datname FROM pg_catalog.pg_database ' \
+                  'WHERE NOT datistemplate AND datallowconn;'
+  connected = begin
+    databases_query = sql.query(databases_sql, [input('pg_db')])
+    databases_query.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  databases.each do |database|
-    schemas_sql = ''
-    functions_sql = ''
+  databases_query.lines.each do |row|
+    database_owner, database = row.split('|', 2)
+    owners = [input('pg_owner'), *input('pg_superusers')]
+    # pg_database_owner represents the owner of this database.
+    owners << 'pg_database_owner' if owners.include?(database_owner)
+    allowed = owners.map { |name| "'#{name.gsub("'", "''")}'" }.join(',')
 
-    if database == 'postgres'
-      schemas_sql = 'SELECT n.nspname, pg_catalog.pg_get_userbyid(n.nspowner) ' \
-                    'FROM pg_catalog.pg_namespace n ' \
-                    "WHERE pg_catalog.pg_get_userbyid(n.nspowner) <> '#{input('pg_owner')}';"
-      functions_sql = 'SELECT n.nspname, p.proname, ' \
-                      'pg_catalog.pg_get_userbyid(n.nspowner) ' \
-                      'FROM pg_catalog.pg_proc p ' \
-                      'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace ' \
-                      "WHERE pg_catalog.pg_get_userbyid(n.nspowner) <> '#{input('pg_owner')}';"
-    else
-      schemas_sql = 'SELECT n.nspname, pg_catalog.pg_get_userbyid(n.nspowner) ' \
-                    'FROM pg_catalog.pg_namespace n ' \
-                    'WHERE pg_catalog.pg_get_userbyid(n.nspowner) ' \
-                    "NOT IN (#{input('pg_superusers').map { |e| "'#{e}'" }.join(',')}) " \
-                    "AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema';"
-      functions_sql = 'SELECT n.nspname, p.proname, ' \
-                      'pg_catalog.pg_get_userbyid(n.nspowner) ' \
-                      'FROM pg_catalog.pg_proc p ' \
-                      'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace ' \
-                      'WHERE pg_catalog.pg_get_userbyid(n.nspowner) ' \
-                      "NOT IN (#{input('pg_superusers').map { |e| "'#{e}'" }.join(',')}) " \
-                      "AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema';"
-    end
+    schemas_sql = 'SELECT n.nspname, pg_catalog.pg_get_userbyid(n.nspowner) ' \
+                  'FROM pg_catalog.pg_namespace n ' \
+                  "WHERE pg_catalog.pg_get_userbyid(n.nspowner) NOT IN (#{allowed});"
 
-    connection_error = "FATAL:\\s+database \"#{database}\" is not currently " \
-                       'accepting connections'
-    connection_error_regex = Regexp.new(connection_error)
+    functions_sql = 'SELECT n.nspname, p.proname, pg_catalog.pg_get_userbyid(p.proowner) ' \
+                    'FROM pg_catalog.pg_proc p ' \
+                    'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace ' \
+                    "WHERE pg_catalog.pg_get_userbyid(p.proowner) NOT IN (#{allowed});"
 
-    sql_result = sql.query(schemas_sql, [database])
+    objects_sql = 'SELECT n.nspname, c.relname, c.relkind, pg_catalog.pg_get_userbyid(c.relowner) ' \
+                  'FROM pg_catalog.pg_class c ' \
+                  'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
+                  "WHERE c.relkind IN ('r', 'p', 'i', 'I', 'S', 'v', 'm', 'f') " \
+                  "AND pg_catalog.pg_get_userbyid(c.relowner) NOT IN (#{allowed});"
 
-    describe.one do
-      describe sql_result do
+    db = CGI.escape(database).gsub('+', '%20')
+    [schemas_sql, functions_sql, objects_sql].each do |query|
+      describe sql.query(query, [db]) do
+        its('exit_status') { should eq 0 }
         its('output') { should eq '' }
-      end
-
-      describe sql_result do
-        it { should match connection_error_regex }
-      end
-    end
-
-    sql_result = sql.query(functions_sql, [database])
-
-    describe.one do
-      describe sql_result do
-        its('output') { should eq '' }
-      end
-
-      describe sql_result do
-        it { should match connection_error_regex }
-      end
-    end
-
-    types.each do |type|
-      objects_sql = ''
-
-      if database == 'postgres'
-        objects_sql = 'SELECT n.nspname, c.relname, c.relkind, ' \
-                      'pg_catalog.pg_get_userbyid(n.nspowner) FROM pg_catalog.pg_class c ' \
-                      'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
-                      "WHERE c.relkind IN ('#{type}','s','') " \
-                      "AND pg_catalog.pg_get_userbyid(n.nspowner) <> '#{input('pg_owner')}' "
-        "AND n.nspname !~ '^pg_toast';"
-      else
-        objects_sql = 'SELECT n.nspname, c.relname, c.relkind, ' \
-                      'pg_catalog.pg_get_userbyid(n.nspowner) FROM pg_catalog.pg_class c ' \
-                      'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
-                      "WHERE c.relkind IN ('#{type}','s','') " \
-                      'AND pg_catalog.pg_get_userbyid(n.nspowner) ' \
-                      "NOT IN (#{input('pg_superusers').map { |e| "'#{e}'" }.join(',')}) " \
-                      "AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' " \
-                      "AND n.nspname !~ '^pg_toast';"
-      end
-
-      sql_result = sql.query(objects_sql, [database])
-
-      describe.one do
-        describe sql_result do
-          its('output') { should eq '' }
-        end
-
-        describe sql_result do
-          it { should match connection_error_regex }
-        end
       end
     end
   end

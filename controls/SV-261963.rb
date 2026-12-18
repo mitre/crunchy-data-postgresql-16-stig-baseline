@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261963' do
   title 'PostgreSQL must generate audit records when unsuccessful accesses to objects occur.'
   desc 'Without tracking all or selected types of access to all or selected objects (tables, views, procedures, functions, etc.), it would be difficult to establish, correlate, and investigate the events relating to an incident or identify those responsible for one.
@@ -59,68 +62,59 @@ All errors and denials are logged if logging is enabled. To ensure logging is en
   tag nist: ['AU-12 c']
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if file(input('pg_audit_log_dir')).exist?
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
 
-    describe sql.query('DROP TABLE IF EXISTS test_schema.test_table;', [input('pg_db')]) do
-      its('output') { should eq 'DROP TABLE' }
+  marker = "saf_261963_#{SecureRandom.hex(6)}"
+  schema = "#{marker}_schema"
+  table = "#{schema}.test_table"
+  setup_sql = <<~SQL
+    CREATE SCHEMA #{schema};
+    CREATE TABLE #{table}(id INT);
+    INSERT INTO #{table}(id) VALUES (0);
+    CREATE ROLE #{marker};
+  SQL
+  setup = sql.query(setup_sql, [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
+
+  attempts = [
+    "SELECT * FROM #{table};",
+    "INSERT INTO #{table} VALUES (0);",
+    "UPDATE #{table} SET id = 1 WHERE id = 0;",
+    "DROP TABLE #{table};",
+    "DROP SCHEMA #{schema};"
+  ]
+  begin
+    attempts.each do |statement|
+      error = statement.start_with?('DROP SCHEMA') ? 'must be owner of schema' : 'permission denied for schema'
+      describe sql.query("BEGIN; SET ROLE #{marker}; #{statement} ROLLBACK;", [input('pg_db')]) do
+        its('exit_status') { should_not eq 0 }
+        its('output') { should match(/ERROR:\s+#{error} #{schema}/) }
+      end
     end
-
-    describe sql.query('DROP SCHEMA IF EXISTS test_schema;', [input('pg_db')]) do
-      its('output') { should eq 'DROP SCHEMA' }
+  ensure
+    describe sql.query("DROP TABLE #{table}; DROP SCHEMA #{schema}; DROP ROLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
     end
+  end
 
-    describe sql.query('CREATE SCHEMA test_schema;', [input('pg_db')]) do
-      its('output') { should eq 'CREATE SCHEMA' }
-    end
-
-    describe sql.query('CREATE TABLE test_schema.test_table(id INT);', [input('pg_db')]) do
-      its('output') { should eq 'CREATE TABLE' }
-    end
-
-    describe sql.query('INSERT INTO test_schema.test_table(id) VALUES (0);', [input('pg_db')]) do
-      its('output') { should eq 'INSERT 0 1' }
-    end
-
-    describe sql.query('CREATE ROLE bob;', [input('pg_db')]) do
-      its('output') { should eq 'CREATE ROLE' }
-    end
-
-    describe sql.query('SET ROLE bob; SELECT * FROM test_schema.test_table;', [input('pg_db')]) do
-      its('output') { should match(/ERROR:  permission denied for schema test_schema/) }
-    end
-
-    describe sql.query('SET ROLE bob; INSERT INTO test_schema.test_table VALUES (0);', [input('pg_db')]) do
-      its('output') { should match(/ERROR:  permission denied for schema test_schema/) }
-    end
-
-    describe sql.query('SET ROLE bob; UPDATE test_schema.test_table SET id = 1 WHERE id = 0;', [input('pg_db')]) do
-      its('output') { should match(/ERROR:  permission denied for schema test_schema/) }
-    end
-
-    describe sql.query('SET ROLE bob; DROP TABLE test_schema.test_table;', [input('pg_db')]) do
-      its('output') { should match(/ERROR:  permission denied for schema test_schema/) }
-    end
-
-    describe sql.query('SET ROLE bob; DROP SCHEMA test_schema;', [input('pg_db')]) do
-      its('output') { should match(/ERROR:  must be owner of schema test_schema/) }
-    end
-
-    describe sql.query('DROP ROLE bob;', [input('pg_db')]) do
-      its('output') { should match(/DROP ROLE/) }
-    end
-
-    describe command("grep -r \"permission denied for schema test_schema\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*permission denied for schema test_schema.*$/) }
-    end
-
-    describe command("grep -r \"must be owner of schema test_schema\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*must be owner of schema test_schema.*$/) }
-    end
-
-  else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    attempts.each do |statement|
+      its('stdout') { should match(/(?:STATEMENT:|ERROR,42501,).*#{Regexp.escape(statement)}/) }
     end
   end
 end

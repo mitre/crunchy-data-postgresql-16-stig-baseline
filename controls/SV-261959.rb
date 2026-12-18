@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261959' do
   title 'PostgreSQL must generate audit records when unsuccessful attempts to execute privileged activities or
 	other system-level access occur.'
@@ -58,26 +61,45 @@ All denials are logged by default if logging is enabled. To ensure logging is en
   tag nist: ['AU-12 c']
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query('CREATE ROLE fooaudit; SET ROLE fooaudit; CREATE ROLE fooauditbad SUPERUSER;', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
 
-    describe command("grep -r \"must be superuser to create superusers\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*must be superuser to create superusers.*$/) }
-    end
+  marker = "saf_261959_#{SecureRandom.hex(6)}"
+  setup = sql.query("CREATE ROLE #{marker};", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
 
-    describe sql.query('CREATE ROLE fooauditbad CREATEDB; CREATE ROLE fooauditbad CREATEROLE;', [input('pg_db')]) do
-      its('output') { should match(//) }
+  # Roll back even an unexpectedly successful privileged role creation.
+  privileges = ['SUPERUSER', 'CREATEDB', 'CREATEROLE']
+  begin
+    privileges.each do |privilege|
+      describe sql.query("BEGIN; SET ROLE #{marker}; CREATE ROLE #{marker}_test #{privilege}; ROLLBACK;", [input('pg_db')]) do
+        its('exit_status') { should_not eq 0 }
+        its('output') { should match(/ERROR:\s+(permission denied to create role|must be superuser to create superusers)/) }
+      end
     end
+  ensure
+    describe sql.query("DROP ROLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
+    end
+  end
 
-    describe command("grep -r \"permission denied to create role\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*permission denied to create role.*$/) }
-    end
-  else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    privileges.each do |privilege|
+      its('stdout') { should match(/(?:STATEMENT:|ERROR,42501,).*CREATE ROLE #{marker}_test #{privilege}/) }
     end
   end
 end

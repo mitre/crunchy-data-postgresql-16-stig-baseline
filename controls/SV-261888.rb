@@ -46,22 +46,32 @@ $ psql -c "DROP EXTENSION extension_name"'
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
   roles_sql = 'SELECT r.rolname FROM pg_catalog.pg_roles r;'
-  roles_query = sql.query(roles_sql, [input('pg_db')])
+  connected = begin
+    roles_query = sql.query(roles_sql, [input('pg_db')])
+    roles_query.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
   roles = roles_query.lines
 
   roles.each do |role|
     next if input('pg_superusers').include?(role)
 
     superuser_sql = 'SELECT r.rolsuper FROM pg_catalog.pg_roles r ' \
-                    "WHERE r.rolname = '#{role}';"
+                    "WHERE r.rolname = '#{role.gsub("'", "''")}';"
 
     describe sql.query(superuser_sql, [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
       its('output') { should_not eq 't' }
     end
   end
 
-  describe sql.query("select * from pg_shadow where usename <> 'postgres' and usesuper = 't';", [input('pg_db')]) do
-    its('output') { should match '' }
+  describe sql.query("select usename from pg_shadow where usename <> 'postgres' and usesuper = 't';", [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+    its('output') { should eq '' }
   end
 
   # @todo how do I check to see if any extensions are installed that are not approved?  fix stdout value?

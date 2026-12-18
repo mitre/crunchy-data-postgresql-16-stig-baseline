@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261939' do
   title 'PostgreSQL must generate audit records when unsuccessful attempts to access security objects occur.'
   desc 'Changes to the security configuration must be tracked.
@@ -158,26 +161,40 @@ All denials are logged if logging is enabled. To ensure logging is enabled, see 
   tag nist: ['AU-12 c']
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if file(input('pg_audit_log_dir')).exist?
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
 
-    describe sql.query('CREATE ROLE permdeniedtest; CREATE SCHEMA permdeniedschema; SET ROLE permdeniedtest; CREATE TABLE permdeniedschema.usertable(index int);', [input('pg_db')]) do
-      its('output') { should match(//) }
+  marker = "saf_261939_#{SecureRandom.hex(6)}"
+  setup = sql.query("CREATE ROLE #{marker}; CREATE SCHEMA #{marker}; REVOKE ALL ON SCHEMA #{marker} FROM PUBLIC;", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
+
+  begin
+    statement = "BEGIN; SET ROLE #{marker}; CREATE TABLE #{marker}.test_table(id INT); ROLLBACK;"
+    describe sql.query(statement, [input('pg_db')]) do
+      its('exit_status') { should_not eq 0 }
+      its('output') { should match(/ERROR:\s+permission denied for schema #{marker}/) }
     end
-
-    # Find the most recently modified log file in the input('pg_audit_log_dir'), grep for the syntax error statement, and then
-    # test to validate the output matches the regex.
-
-    describe command("grep -r \"permission denied for schema\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*permission denied for schema permdeniedschema..*$/) }
+  ensure
+    describe sql.query("DROP SCHEMA #{marker}; DROP ROLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
     end
+  end
 
-    describe sql.query('SET ROLE postgres; DROP SCHEMA IF EXISTS permdeniedschema; DROP ROLE IF EXISTS permdeniedtest;', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
-  else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
-    end
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/permission denied for schema #{marker}/) }
   end
 end

@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261870' do
   title 'PostgreSQL must produce audit records containing sufficient information to establish the outcome (success or
   failure) of the events.'
@@ -87,73 +90,96 @@ $ sudo systemctl reload postgresql-${PGVER?})
   tag nist: ['AU-3', 'AU-3 e']
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  describe sql.query('DROP TABLE IF EXISTS stig_test;', [input('pg_db')]) do
-    its('output') { should eq 'DROP TABLE' }
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
+
+  marker = "saf_261870_#{SecureRandom.hex(6)}"
+  table = "#{marker}_table"
+  role = "#{marker}_role"
+  setup = sql.query("CREATE TABLE #{table}(id INT); CREATE ROLE #{role};", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
+
+  changes = {
+    "INSERT INTO #{table}(id) VALUES (0);" => 'INSERT 0 1',
+    "ALTER TABLE #{table} ADD COLUMN name text;" => 'ALTER TABLE',
+    "UPDATE #{table} SET id = 1 WHERE id = 0;" => 'UPDATE 1'
+  }
+  denials = {
+    "INSERT INTO #{table}(id) VALUES (1);" => 'permission denied for',
+    "ALTER TABLE #{table} DROP COLUMN name;" => 'must be owner of',
+    "UPDATE #{table} SET id = 0 WHERE id = 1;" => 'permission denied for'
+  }
+  begin
+    changes.each do |statement, expected|
+      describe sql.query(statement, [input('pg_db')]) do
+        its('exit_status') { should eq 0 }
+        its('output') { should eq expected }
+      end
+    end
+
+    denials.each do |statement, error|
+      describe sql.query("SET ROLE #{role}; #{statement}", [input('pg_db')]) do
+        its('exit_status') { should_not eq 0 }
+        its('output') { should match(/ERROR:\s+#{error} (?:relation|table) #{table}/) }
+      end
+    end
+  ensure
+    describe sql.query("DROP TABLE #{table}; DROP ROLE #{role};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
+    end
   end
 
-  describe sql.query('CREATE TABLE stig_test(id INT);', [input('pg_db')]) do
-    its('output') { should eq 'CREATE TABLE' }
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/AUDIT: SESSION.*CREATE TABLE #{table}/) }
+    changes.each_key do |statement|
+      its('stdout') { should match(/AUDIT: SESSION.*#{Regexp.escape(statement)}/) }
+    end
+    denials.each_key do |statement|
+      its('stdout') { should match(/(?:STATEMENT:|ERROR,42501,).*#{Regexp.escape(statement)}/) }
+    end
+    its('stdout') { should match(/AUDIT: SESSION.*DROP TABLE #{table}/) }
   end
 
-  describe sql.query('INSERT INTO stig_test(id) VALUES (0);', [input('pg_db')]) do
-    its('output') { should eq 'INSERT 0 1' }
+  {
+    'pgaudit.log_catalog' => 'on',
+    'pgaudit.log_level' => 'log',
+    'pgaudit.log_parameter' => 'on',
+    'pgaudit.log_statement_once' => 'off',
+    'log_error_verbosity' => 'default',
+    'log_duration' => 'on'
+  }.each do |setting, expected|
+    describe sql.query("SHOW #{setting};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
+      its('output') { should eq expected }
+    end
   end
 
-  describe sql.query('ALTER TABLE stig_test ADD COLUMN name text;', [input('pg_db')]) do
-    its('output') { should eq 'ALTER TABLE' }
+  audit_classes = sql.query('SHOW pgaudit.log;', [input('pg_db')])
+  describe audit_classes do
+    its('exit_status') { should eq 0 }
   end
 
-  describe sql.query('UPDATE stig_test SET id = 1 WHERE id = 0;', [input('pg_db')]) do
-    its('output') { should eq 'UPDATE 1' }
-  end
-
-  describe sql.query('show pgaudit.log_catalog') do
-    its('output') { should_not match(/off|false/i) }
-  end
-
-  describe sql.query('show pgaudit.log_level') do
-    its('output') { should eq 'log' }
-  end
-
-  describe sql.query('show pgaudit.log_parameter') do
-    its('output') { should_not match(/off|false/i) }
-  end
-
-  describe sql.query('show pgaudit.log_statement_once') do
-    its('output') { should eq 'off' }
-  end
-
-  describe sql.query('show pgaudit.log') do
-    its('output') { should eq 'ddl, read, role, write, function, misc, misc_set' }
-  end
-
-  describe sql.query('CREATE ROLE foostigtest LOGIN CONNECTION LIMIT 100;') do
-    its('output') { should eq 'CREATE ROLE' }
-  end
-
-  describe sql.query('SET ROLE foostigtest; INSERT INTO stig_test(id) VALUES (1);', [input('pg_db')]) do
-    its('output') { should match(/\n(\[sudo\] password for .*: |)ERROR:  permission denied for (relation|table) stig_test/) }
-  end
-
-  describe sql.query('SET ROLE foostigtest; ALTER TABLE stig_test DROP COLUMN name;', [input('pg_db')]) do
-    its('output') { should match(/\n(\[sudo\] password for .*: |)ERROR:  must be owner of (relation|table) stig_test/) }
-  end
-
-  describe sql.query('SET ROLE foostigtest; UPDATE stig_test SET id = 0 WHERE id = 1;', [input('pg_db')]) do
-    its('output') { should match(/\n(\[sudo\] password for .*: |)ERROR:  permission denied for (relation|table) stig_test/) }
-  end
-
-  describe sql.query('DROP TABLE stig_test;', [input('pg_db')]) do
-    its('output') { should eq 'DROP TABLE' }
-  end
-
-  describe sql.query('DROP ROLE foostigtest') do
-    its('output') { should eq 'DROP ROLE' }
-  end
-
-  describe postgres_conf(input('pg_conf_file')) do
-    its('log_error_verbosity') { should eq 'default' }
-    its('log_duration') { should eq 'on' }
+  # pgAudit supports "all" and exclusions such as "-write".
+  classes = audit_classes.output.downcase.split(',').map(&:strip)
+  required = %w[ddl role read write]
+  enabled = classes.include?('all') ? required : classes
+  excluded = classes.grep(/\A-/).map { |name| name.delete_prefix('-') }
+  describe 'Enabled pgAudit classes' do
+    subject { excluded.include?('all') ? [] : enabled - excluded }
+    it { should include(*required) }
   end
 end

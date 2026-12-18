@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261952' do
   title 'PostgreSQL must generate audit records when security objects are deleted.'
   desc "The removal of security objects from the database/PostgreSQL would seriously degrade a system's
@@ -50,38 +53,50 @@ $ sudo systemctl reload postgresql-${PGVER?}"
   tag nist: ['AU-12 c']
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query("CREATE TABLE stig_test(id INT); ALTER TABLE stig_test ENABLE ROW LEVEL SECURITY; CREATE POLICY lock_table ON stig_test USING ('postgres' = current_user); DROP POLICY lock_table ON stig_test; ALTER TABLE stig_test DISABLE ROW LEVEL SECURITY; DROP TABLE stig_test;", [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
 
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*CREATE TABLE,,,CREATE TABLE stig_test.*$/) }
-    end
+  marker = "saf_261952_#{SecureRandom.hex(6)}"
+  setup = sql.query("CREATE TABLE #{marker}(id INT);", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
 
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*ALTER TABLE stig_test ENABLE ROW LEVEL SECURITY.*$/) }
+  changes = [
+    "ALTER TABLE #{marker} ENABLE ROW LEVEL SECURITY;",
+    "CREATE POLICY lock_table ON #{marker} USING ('postgres' = current_user);",
+    "DROP POLICY lock_table ON #{marker};",
+    "ALTER TABLE #{marker} DISABLE ROW LEVEL SECURITY;"
+  ]
+  begin
+    changes.each do |statement|
+      describe sql.query(statement, [input('pg_db')]) do
+        its('exit_status') { should eq 0 }
+      end
     end
+  ensure
+    describe sql.query("DROP TABLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
+    end
+  end
 
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*CREATE POLICY lock_table ON stig_test.*$/) }
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/AUDIT: SESSION.*CREATE TABLE #{marker}/) }
+    changes.each do |statement|
+      its('stdout') { should match(/AUDIT: SESSION.*#{Regexp.escape(statement)}/) }
     end
-
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*DROP POLICY lock_table ON stig_test.*$/) }
-    end
-
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*ALTER TABLE stig_test DISABLE ROW LEVEL SECURITY.*$/) }
-    end
-
-    describe command("grep -r \"AUDIT: SESSION\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*DROP TABLE stig_test.*$/) }
-    end
-  else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
-    end
+    its('stdout') { should match(/AUDIT: SESSION.*DROP TABLE #{marker}/) }
   end
 end

@@ -25,11 +25,11 @@ $ grep 'AUDIT:.*,CREATE TABLE.*example' ${PGLOG?}/<latest_log>
 $ psql -c 'DROP TABLE example;'
 
 If organization-defined auditable events are not being audited, this is a finding.)
-  desc 'fix', 'Configure PostgreSQL to generate audit records for at least the DOD minimum set of events.
+  desc 'fix', "Configure PostgreSQL to generate audit records for at least the #{input('org_name')[:acronym]} minimum set of events.
 
-Using "pgaudit", PostgreSQL can be configured to audit these requests. Refer to supplementary content APPENDIX-B for documentation on installing pgaudit.
+Using \"pgaudit\", PostgreSQL can be configured to audit these requests. Refer to supplementary content APPENDIX-B for documentation on installing pgaudit.
 
-To ensure logging is enabled, see the instructions in the supplementary content APPENDIX-C.'
+To ensure logging is enabled, see the instructions in the supplementary content APPENDIX-C."
   impact 0.5
   tag severity: 'medium'
   tag gtitle: 'SRG-APP-000089-DB-000064'

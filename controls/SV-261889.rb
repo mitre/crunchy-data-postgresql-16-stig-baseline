@@ -40,7 +40,7 @@ $ export PGPORT=5432)
   tag severity: 'medium'
   tag gtitle: 'SRG-APP-000142-DB-000094'
   tag gid: 'V-261889'
-  tag rid: 'SV-261889r1000672_rule'
+  tag rid: 'SV-261889r1043177_rule'
   tag stig_id: 'CD16-00-003500'
   tag fix_id: 'F-65651r1000671_fix'
   tag cci: ['CCI-000382']
@@ -48,19 +48,33 @@ $ export PGPORT=5432)
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('SHOW port;', [input('pg_db')]) do
-    its('output') { should eq input('pg_port') }
+  connected = begin
+    sql_output = sql.query('SHOW port;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe sql_output do
+    its('output') { should eq input('pg_port').to_s }
   end
 
-  if virtualization.system == 'docker'
-    describe 'The docker container must have networking tools to check its ports and their processes' do
-      skip 'If the currently defined port configuration is deemed prohibited, this is a finding.'
+  addresses = sql.query('SHOW listen_addresses;', [input('pg_db')])
+  describe addresses do
+    its('exit_status') { should eq 0 }
+  end
+  if addresses.exit_status == 0
+    describe 'Approved PostgreSQL listeners' do
+      skip "Compare listen_addresses=#{addresses.output} and port=#{sql_output.output} with the organization's approved endpoints."
     end
+  end
 
-  else
+  unless virtualization.system == 'docker'
     describe port(input('pg_port')) do
       it { should be_listening }
-      its('processes') { should match ['postmaster'] }
+      its('processes') { should include('postgres').or include('postmaster') }
     end
   end
 end

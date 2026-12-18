@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261934' do
   title 'When invalid inputs are received, PostgreSQL must behave in a predictable and documented manner that
 	reflects organizational and system objectives.'
@@ -41,23 +44,29 @@ All errors and denials are logged if logging is enabled.'
   tag cci: ['CCI-002754']
   tag nist: ['SI-10 (3)']
 
-  pg_audit_log_dir = input('pg_audit_log_dir')
-
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  if file(pg_audit_log_dir).exist?
-    describe sql.query('CREAT TABLE incorrect_syntax2(id INT);', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-    # Find the most recently modified log file in the input('pg_audit_log_dir'), grep for the syntax error statement, and then
-    # test to validate the output matches the regex.
-    describe command("grep -r \"syntax error at or near\" #{pg_audit_log_dir}/") do
-      its('stdout') { should match(/^.*syntax error at or near ..CREAT..*$/) }
-    end
-  else
-    describe "The #{pg_audit_log_dir} directory was not found. Check path for this postgres version/install to define the value for the 'pg_audit_log_dir' inspec input parameter." do
-      skip "The #{pg_audit_log_dir} directory was not found. Check path for this postgres version/install to define the value for the 'pg_audit_log_dir' inspec input parameter."
-    end
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
+
+  marker = "saf_261934_#{SecureRandom.hex(6)}"
+  describe sql.query("CREAT TABLE #{marker}(id INT);", [input('pg_db')]) do
+    its('exit_status') { should_not eq 0 }
+    its('output') { should match(/ERROR:\s+syntax error at or near "CREAT"/) }
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/(?:STATEMENT:|ERROR,42601,).*CREAT TABLE #{marker}/) }
   end
 end

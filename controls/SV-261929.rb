@@ -23,7 +23,7 @@ For more information on configuring PostgreSQL to use SSL, refer to supplementar
   tag severity: 'medium'
   tag gtitle: 'SRG-APP-000427-DB-000385'
   tag gid: 'V-261929'
-  tag rid: 'SV-261929r1000792_rule'
+  tag rid: 'SV-261929r1193220_rule'
   tag stig_id: 'CD16-00-008400'
   tag fix_id: 'F-65691r1000791_fix'
   tag cci: ['CCI-002470']
@@ -31,11 +31,21 @@ For more information on configuring PostgreSQL to use SSL, refer to supplementar
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('SHOW ssl_ca_file;', [input('pg_db')]) do
+  connected = begin
+    sql_output = sql.query('SHOW ssl_ca_file;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe sql_output do
     its('output') { should_not eq '' }
   end
 
   describe sql.query('SHOW ssl_cert_file;', [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
     its('output') { should_not eq '' }
   end
 end

@@ -1,3 +1,5 @@
+require 'cgi'
+
 control 'SV-261924' do
   title 'PostgreSQL must enforce access restrictions associated with changes to the configuration of the DBMS or database(s).'
   desc 'Failure to provide logical access restrictions associated with changes to configuration may have
@@ -46,22 +48,31 @@ $ psql -c "REVOKE ALL PRIVILEGES ON <table> FROM <role_name>"'
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
   roles_sql = 'SELECT r.rolname FROM pg_catalog.pg_roles r;'
-  roles_query = sql.query(roles_sql, [input('pg_db')])
+  connected = begin
+    roles_query = sql.query(roles_sql, [input('pg_db')])
+    roles_query.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
   roles = roles_query.lines
 
   roles.each do |role|
     next if input('pg_superusers').include?(role)
 
     superuser_sql = 'SELECT r.rolsuper FROM pg_catalog.pg_roles r ' \
-                    "WHERE r.rolname = '#{role}';"
+                    "WHERE r.rolname = '#{role.gsub("'", "''")}';"
 
     describe sql.query(superuser_sql, [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
       its('output') { should_not eq 't' }
     end
   end
 
-  authorized_owners = input('pg_superusers')
-  owners = authorized_owners.join('|')
+  authorized = [input('pg_owner'), *input('pg_superusers')]
+  owners = authorized.map { |name| Regexp.escape(name) }.join('|')
 
   database_granted_privileges = 'CTc'
   database_public_privileges = 'Tc'
@@ -69,40 +80,36 @@ $ psql -c "REVOKE ALL PRIVILEGES ON <table> FROM <role_name>"'
                  "=[#{database_public_privileges}]+)/\\w+,?)+|)\\|"
   database_acl_regex = Regexp.new(database_acl)
 
-  schema_granted_privileges = 'UC'
-  schema_public_privileges = 'U'
-  schema_acl = "^((((#{owners})=[#{schema_granted_privileges}]+|" \
-               "=[#{schema_public_privileges}]+)/\\w+,?)+|)\\|"
-  schema_acl_regex = Regexp.new(schema_acl)
-
-  databases_sql = 'SELECT datname FROM pg_catalog.pg_database where not datistemplate;'
+  databases_sql = 'SELECT pg_catalog.pg_get_userbyid(datdba), datname FROM pg_catalog.pg_database ' \
+                  'WHERE NOT datistemplate AND datallowconn;'
   databases_query = sql.query(databases_sql, [input('pg_db')])
-  databases = databases_query.lines
+  describe databases_query do
+    its('exit_status') { should eq 0 }
+  end
+  next unless databases_query.exit_status == 0
 
-  databases.each do |database|
+  schemas_sql = "SELECT pg_catalog.array_to_string(n.nspacl, E','), n.nspname " \
+                'FROM pg_catalog.pg_namespace n ' \
+                "WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema';"
+
+  databases_query.lines.each do |row|
+    database_owner, database = row.split('|', 2)
     datacl_sql = "SELECT pg_catalog.array_to_string(datacl, E','), datname " \
-                 "FROM pg_catalog.pg_database WHERE datname = '#{database}';"
+                 "FROM pg_catalog.pg_database WHERE datname = '#{database.gsub("'", "''")}';"
 
     describe sql.query(datacl_sql, [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
       its('output') { should match database_acl_regex }
     end
 
-    schemas_sql = 'SELECT n.nspname, FROM pg_catalog.pg_namespace n ' \
-                  "WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema';"
-    schemas_query = sql.query(schemas_sql, [database])
-    # Handle connection disabled on database
-    next unless schemas_query.methods.include?(:output)
+    # Only allow pg_database_owner when its effective owner is authorized.
+    schema_owners = authorized.include?(database_owner) ? "#{owners}|pg_database_owner" : owners
+    schema_acl_regex = %r{^(?:(?:(?:#{schema_owners})=[UC]+|=U)/\w+,?)*\|}
 
-    schemas = schemas_query.lines
-
-    schemas.each do |schema|
-      nspacl_sql = "SELECT pg_catalog.array_to_string(n.nspacl, E','), " \
-                   'n.nspname FROM pg_catalog.pg_namespace n ' \
-                   "WHERE n.nspname = '#{schema}';"
-
-      describe sql.query(nspacl_sql) do
-        its('output') { should match schema_acl_regex }
-      end
+    db = CGI.escape(database).gsub('+', '%20')
+    describe sql.query(schemas_sql, [db]) do
+      its('exit_status') { should eq 0 }
+      its('lines') { should all(match(schema_acl_regex)) }
     end
   end
 end

@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261945' do
   title 'PostgreSQL must generate audit records when unsuccessful attempts to modify privileges/permissions occur.'
   desc 'Failed attempts to change the permissions, privileges, and roles granted to users and roles must be tracked. Without an audit trail, unauthorized attempts to elevate or restrict privileges could go undetected.
@@ -41,18 +44,45 @@ All denials are logged by default if logging is enabled. To ensure logging is en
   tag nist: ['AU-12 c']
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query('CREATE ROLE fooaudit; CREATE TABLE fooaudittest (id int); SET ROLE fooaudit; GRANT ALL PRIVILEGES ON fooaudittest TO fooaudit; DROP TABLE IF EXISTS fooaudittest;', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
 
-    describe command("grep -r \"permission denied for relation\\|table\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*pg_authid.*$/) }
+  marker = "saf_261945_#{SecureRandom.hex(6)}"
+  table = "#{marker}_table"
+  setup = sql.query("CREATE ROLE #{marker}; CREATE TABLE #{table}(id INT);", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
+
+  attempts = ["GRANT ALL PRIVILEGES ON #{table} TO #{marker};", "REVOKE ALL PRIVILEGES ON #{table} FROM #{marker};"]
+  begin
+    attempts.each do |statement|
+      describe sql.query("SET ROLE #{marker}; #{statement}", [input('pg_db')]) do
+        its('exit_status') { should_not eq 0 }
+        its('output') { should match(/ERROR:\s+permission denied for (relation|table) #{table}/) }
+      end
     end
-  else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
+  ensure
+    describe sql.query("DROP TABLE #{table}; DROP ROLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
+    end
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    attempts.each do |statement|
+      its('stdout') { should match(/(?:STATEMENT:|ERROR,42501,).*#{Regexp.escape(statement)}/) }
     end
   end
 end

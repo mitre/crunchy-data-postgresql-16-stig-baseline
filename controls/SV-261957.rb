@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261957' do
   title 'PostgreSQL must generate audit records when unsuccessful logons or connection attempts occur.'
   desc 'For completeness of forensic analysis, it is necessary to track failed attempts to log on to
@@ -52,19 +55,30 @@ $ sudo systemctl reload postgresql-${PGVER?})
   tag nist: ['AU-12 c']
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if file(input('pg_audit_log_dir')).exist?
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
 
-    describe sql.query('SET ROLE pgauditrolefailuretest;', [input('pg_db')]) do
-      its('output') { should match(//) }
-    end
+  marker = "saf_261957_#{SecureRandom.hex(6)}"
+  # Exercise authentication with a nonexistent user and a dummy password.
+  login = ['psql', '-X', '-w', '-h', input('pg_host'), '-p', input('pg_port').to_s,
+           '-U', marker, '-d', input('pg_db'), '-c', 'SELECT 1;']
+  describe command("PGCONNECT_TIMEOUT=5 PGPASSWORD=invalid-audit-probe #{Shellwords.join(login)}") do
+    its('exit_status') { should_not eq 0 }
+    its('stderr') { should match(/FATAL:.*#{marker}/) }
+  end
 
-    describe command("grep -r \"does not exist\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*role ""pgauditrolefailuretest"" does not exist.*$/) }
-    end
-  else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
-    end
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/FATAL.*#{marker}/) }
   end
 end

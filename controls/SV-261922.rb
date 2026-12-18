@@ -53,7 +53,16 @@ $ sudo systemctl reload postgresql-${PGVER?})
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('SHOW log_line_prefix;', [input('pg_db')]) do
+  connected = begin
+    sql_output = sql.query('SHOW log_line_prefix;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe sql_output do
     its('output') { should match '%m' }
   end
 end

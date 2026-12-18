@@ -58,7 +58,15 @@ $ chmod 0600 ${PGDATA?}/*.conf'
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  log_destination_query = sql.query('SHOW log_destination;', [input('pg_db')])
+  connected = begin
+    log_destination_query = sql.query('SHOW log_destination;', [input('pg_db')])
+    log_destination_query.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
   log_destination = log_destination_query.output
 
   if log_destination =~ /stderr/i

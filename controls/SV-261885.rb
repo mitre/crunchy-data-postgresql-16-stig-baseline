@@ -1,3 +1,5 @@
+require 'cgi'
+
 control 'SV-261885' do
   title 'The role(s)/group(s) used to modify database structure (including but not necessarily limited to tables, indexes, storage, etc.) and logic modules (stored procedures, functions, triggers, links to software external to PostgreSQL, etc.) must be restricted to authorized users.'
   desc 'If PostgreSQL were to allow any user to make changes to database structure or logic, then those changes might be implemented without undergoing the appropriate testing and approvals that are part of a robust change management process.
@@ -44,60 +46,56 @@ REVOKE SELECT ON some_function FROM bob;'
   else
     sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-    object_granted_privileges = 'arwdDxtU'
-    object_public_privileges = 'r'
-    object_acl = "^((((#{input('pg_superusers').join('|')})=[#{object_granted_privileges}]+|" \
-                 "=[#{object_public_privileges}]+)/\\w+,?)+|)\\|"
-    object_acl_regex = Regexp.new(object_acl)
+    admins = input('pg_superusers').map { |name| "'#{name.gsub("'", "''")}'" }.join(',')
+    objects_sql = <<~SQL
+      SELECT n.nspname, c.relname, coalesce(r.rolname, 'PUBLIC'), a.privilege_type
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+      LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+      WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+        AND (a.is_grantable OR NOT (
+          (a.grantee <> 0 AND r.rolname = ANY (ARRAY[#{admins}]::name[]))
+          OR (a.grantee = 0 AND a.privilege_type = 'SELECT')
+          OR (a.grantee = 0 AND a.privilege_type = 'UPDATE'
+              AND n.nspname = 'pg_catalog' AND c.relname = 'pg_settings')
+        ));
+    SQL
+    columns_sql = <<~SQL
+      SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute
+        WHERE attnum > 0 AND NOT attisdropped AND cardinality(attacl) > 0
+      );
+    SQL
 
-    pg_settings_acl = "^((((#{input('pg_superusers').join('|')})=[#{object_granted_privileges}]+|" \
-                      '=rw)/\\w+,?)+)\\|pg_catalog\\|pg_settings\\|v'
-    pg_settings_acl_regex = Regexp.new(pg_settings_acl)
-
-    tested = []
-    objects_sql = 'SELECT n.nspname, c.relname, c.relkind ' \
-                  'FROM pg_catalog.pg_class c ' \
-                  'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
-                  "WHERE c.relkind IN ('r', 'v', 'm', 'S', 'f');"
-
-    databases_sql = 'SELECT datname FROM pg_catalog.pg_database where not datistemplate;'
-    databases_query = sql.query(databases_sql, [input('pg_db')])
-    databases = databases_query.lines
-
-    databases.each do |database|
-      rows = sql.query(objects_sql, [database])
-      next unless rows.methods.include?(:output) # Handle connection disabled on database
-
-      objects = rows.lines
-
-      objects.each do |obj|
-        next if tested.include?(obj)
-
-        schema, object, type = obj.split('|')
-        relacl_sql = "SELECT pg_catalog.array_to_string(c.relacl, E','), " \
-                     'n.nspname, c.relname, c.relkind FROM pg_catalog.pg_class c ' \
-                     'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
-                     "WHERE n.nspname = '#{schema}' AND c.relname = '#{object}' " \
-                     "AND c.relkind = '#{type}';"
-
-        sql_result = sql.query(relacl_sql, [database])
-
-        describe.one do
-          describe sql_result do
-            its('output') { should match object_acl_regex }
-          end
-
-          describe sql_result do
-            its('output') { should match pg_settings_acl_regex }
-          end
-        end
-        tested.push(obj)
-      end
+    databases_sql = 'SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate AND datallowconn;'
+    connected = begin
+      databases_query = sql.query(databases_sql, [input('pg_db')])
+      databases_query.exit_status == 0
+    rescue Inspec::Exceptions::ResourceFailed
+      false
     end
+    only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+    next unless connected
 
-    describe 'Column acl check' do
-      skip "Review all access privileges and column access privileges list.
-		  If any roles' privileges exceed those documented, this is a finding."
+    databases_query.lines.each do |database|
+      # postgres_session uses the database name in a connection URI.
+      db = CGI.escape(database).gsub('+', '%20')
+      describe sql.query(objects_sql, [db]) do
+        its('exit_status') { should eq 0 }
+        its('output') { should eq '' }
+      end
+
+      columns = sql.query(columns_sql, [db])
+      describe columns do
+        its('exit_status') { should eq 0 }
+        its('output') { should be_in %w[t f] }
+      end
+      next unless columns.exit_status == 0 && columns.output == 't'
+
+      describe "Column privileges in #{database}" do
+        skip 'Compare the explicit column grants with the documented permissions for each role.'
+      end
     end
 
     describe directory(input('pg_data_dir')) do

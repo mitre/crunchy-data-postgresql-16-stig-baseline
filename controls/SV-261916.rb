@@ -38,46 +38,27 @@ $ psql -c "ALTER FUNCTION <function_name> SECURITY INVOKER"'
   tag nist: ['AC-6 (8)']
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
-  pg_db = input('pg_db')
 
-  security_definer_sql = 'SELECT nspname, proname, prosecdef ' \
+  security_definer_sql = 'SELECT nspname, proname, proargtypes, prosecdef, rolname, proconfig ' \
                          'FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid ' \
-                         "JOIN pg_roles a ON a.oid = p.proowner WHERE prosecdef = 't';"
+                         'JOIN pg_authid a ON a.oid = p.proowner WHERE prosecdef OR NOT proconfig IS NULL;'
+  connected = begin
+    functions = sql.query(security_definer_sql, [input('pg_db')])
+    functions.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  databases_sql = "SELECT datname FROM pg_catalog.pg_database where datname = '#{pg_db}';"
-  databases_query = sql.query(databases_sql, [pg_db])
-  databases = databases_query.lines
+  allowed_functions = input('privilege_escalation_functions')
+  elevated = functions.lines.filter_map do |line|
+    schema, name, _, security_definer = line.split('|')
+    "#{schema}.#{name}" if security_definer == 't' && !allowed_functions.include?(name)
+  end
 
-  # User-specified list of allowed privilege escalation functions
-  # Setting value: [] ensures the control won’t crash if privilege_escalation_functions isn’t defined at all.
-  allowed_functions = input('privilege_escalation_functions', value: [])
-
-  databases.each do |database|
-    connection_error = "FATAL:\\s+database \"#{database}\" is not currently " \
-                       'accepting connections'
-    connection_error_regex = Regexp.new(connection_error)
-
-    sql_result = sql.query(security_definer_sql, [database])
-
-    describe.one do
-      # Case 1: No allowed functions specified → ensure no privilege escalation functions are returned
-      if allowed_functions.empty?
-        describe "SQL query result for database '#{database}'" do
-          it 'should not return any privilege escalation functions (OK)' do
-            expect(sql_result.lines.map(&:strip)).to be_empty.or match(connection_error_regex)
-          end
-        end
-      else
-        # Case 2: Validate returned functions against the allowed list
-        returned_functions = sql_result.lines.map { |line| line.split('|')[1].strip } # Extract function names
-        returned_functions.each do |function_name|
-          describe "Function '#{function_name}'" do
-            it 'should be in the list of allowed privilege escalation functions (Trusted)' do
-              expect(function_name).to be_in(allowed_functions)
-            end
-          end
-        end
-      end
-    end
+  describe 'Undocumented SECURITY DEFINER functions' do
+    subject { elevated - allowed_functions }
+    it { should be_empty }
   end
 end

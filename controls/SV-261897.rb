@@ -41,7 +41,16 @@ For the complete list of permissions allowed by roles, refer to the official doc
   authorized_roles = input('pg_superusers')
 
   roles_sql = 'SELECT r.rolname FROM pg_catalog.pg_roles r where r.rolsuper;'
-  describe sql.query(roles_sql, [input('pg_db')]) do
+  connected = begin
+    sql_output = sql.query(roles_sql, [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe sql_output do
     its('lines.sort') { should cmp authorized_roles.sort }
   end
 end

@@ -47,33 +47,58 @@ database administrator account(s) must not be granted to anyone without official
   tag cci: ['CCI-001084']
   tag nist: ['SC-3']
 
-  exceptions = input('pg_object_exceptions').map { |e| "'#{e}'" }.join(',').to_s
-  object_acl = "^(((#{input('pg_owner')}=[#{input('pg_object_granted_privileges')}]+|" \
-               "=[#{input('pg_object_public_privileges')}]+)\\/\\w+,?)+|)$"
+  exceptions = input('pg_object_exceptions').map { |name| "'#{name.gsub("'", "''")}'" }.join(',')
+  exception_clause = exceptions.empty? ? '' : "AND c.relname NOT IN (#{exceptions})"
+  admins = input('pg_superusers').map { |name| "'#{name.gsub("'", "''")}'" }.join(',')
+  # Map the profile's PostgreSQL ACL letters to the names returned by aclexplode.
+  privileges = { 'a' => 'INSERT', 'r' => 'SELECT', 'w' => 'UPDATE', 'd' => 'DELETE',
+                 'D' => 'TRUNCATE', 'x' => 'REFERENCES', 't' => 'TRIGGER', 'U' => 'USAGE' }
+  grants = lambda do |letters|
+    privileges.values_at(*letters.chars).compact.map { |name| "'#{name}'" }.join(',')
+  end
+  granted = grants.call(input('pg_object_granted_privileges'))
+  public_grants = grants.call(input('pg_object_public_privileges'))
   schemas = %w[pg_catalog information_schema]
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
   schemas.each do |schema|
-    objects_sql = 'SELECT n.nspname, c.relname, c.relkind, ' \
-                  "pg_catalog.array_to_string(c.relacl, E',') FROM pg_catalog.pg_class c " \
-                  'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
-                  "WHERE c.relkind IN ('r', 'v', 'm', 'S', 'f') " \
-                  "AND n.nspname ~ '^(#{schema})$' " \
-                  "AND pg_catalog.array_to_string(c.relacl, E',') !~ '#{object_acl}' " \
-                  "AND c.relname NOT IN (#{exceptions});"
+    objects_sql = <<~SQL
+      SELECT n.nspname, c.relname, coalesce(r.rolname, 'PUBLIC'), a.privilege_type
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+      LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+      WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') AND n.nspname = '#{schema}'
+        #{exception_clause}
+        AND (a.is_grantable OR NOT (
+          (a.grantee <> 0 AND r.rolname = ANY (ARRAY[#{admins}]::name[])
+            AND a.privilege_type = ANY (ARRAY[#{granted}]::text[]))
+          OR (a.grantee = 0 AND a.privilege_type = ANY (ARRAY[#{public_grants}]::text[]))
+        ));
+    SQL
 
-    describe sql.query(objects_sql, [input('pg_db')]) do
+    connected = begin
+      sql_output = sql.query(objects_sql, [input('pg_db')])
+      sql_output.exit_status == 0
+    rescue Inspec::Exceptions::ResourceFailed
+      false
+    end
+    only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+    break unless connected
+
+    describe sql_output do
       its('output') { should eq '' }
     end
 
     functions_sql = 'SELECT n.nspname, p.proname, ' \
-                    'pg_catalog.pg_get_userbyid(n.nspowner) ' \
+                    'pg_catalog.pg_get_userbyid(p.proowner) ' \
                     'FROM pg_catalog.pg_proc p ' \
                     'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace ' \
                     "WHERE n.nspname ~ '^(#{schema})$' " \
-                    "AND pg_catalog.pg_get_userbyid(n.nspowner) <> '#{input('pg_owner')}';"
+                    "AND pg_catalog.pg_get_userbyid(p.proowner) <> ALL (ARRAY[#{admins}]::name[]);"
 
     describe sql.query(functions_sql, [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
       its('output') { should eq '' }
     end
   end

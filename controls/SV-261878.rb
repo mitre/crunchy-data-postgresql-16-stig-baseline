@@ -1,3 +1,5 @@
+require 'shellwords'
+
 control 'SV-261878' do
   title 'PostgreSQL must protect its audit features from unauthorized access.'
   desc 'Protecting audit data also includes identifying and protecting the tools used to view and manipulate log data.
@@ -73,24 +75,57 @@ $ psql -c "ALTER ROLE <role-name> WITH NOSUPERUSER"'
     it { should be_grouped_into input('pg_group') }
   end
 
-  describe directory(input('pgaudit_installation')) do
-    it { should be_owned_by 'root' }
-    it { should be_grouped_into 'root' }
-  end
-
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
   roles_sql = 'SELECT r.rolname FROM pg_catalog.pg_roles r;'
-  roles_query = sql.query(roles_sql, [input('pg_db')])
+  connected = begin
+    roles_query = sql.query(roles_sql, [input('pg_db')])
+    roles_query.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  # Package layouts differ. Resolve the server's extension directory when needed.
+  installation = input('pgaudit_installation')
+  unless file(installation).exist?
+    share = sql.query("SELECT setting FROM pg_catalog.pg_config WHERE name = 'SHAREDIR';", [input('pg_db')])
+    describe share do
+      its('exit_status') { should eq 0 }
+      its('output') { should_not eq '' }
+    end
+    installation = File.join(share.output, 'extension') if share.exit_status == 0 && !share.output.empty?
+  end
+
+  paths = [installation]
+  if directory(installation).directory?
+    installation = "./#{installation}" if installation.start_with?('-')
+    files = command("find -H #{Shellwords.escape(installation)} -type f -name 'pgaudit*' -print")
+    describe files do
+      its('exit_status') { should eq 0 }
+      its('stdout') { should_not eq '' }
+    end
+    paths = files.stdout.lines(chomp: true)
+  end
+
+  paths.each do |path|
+    describe file(path) do
+      its('uid') { should eq 0 }
+      its('gid') { should eq 0 }
+    end
+  end
+
   roles = roles_query.lines
 
   roles.each do |role|
     next if input('pg_superusers').include?(role)
 
     superuser_sql = 'SELECT r.rolsuper FROM pg_catalog.pg_roles r ' \
-                    "WHERE r.rolname = '#{role}';"
+                    "WHERE r.rolname = '#{role.gsub("'", "''")}';"
 
     describe sql.query(superuser_sql, [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
       its('output') { should_not eq 't' }
     end
   end

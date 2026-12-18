@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261863' do
   title 'PostgreSQL must be able to generate audit records when privileges/permissions are retrieved.'
   desc 'Under some circumstances, it may be useful to monitor who/what is reading privilege/permission/role
@@ -68,21 +71,38 @@ $ sudo systemctl reload postgresql-${PGVER?}"
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('SHOW shared_preload_libraries;', [input('pg_db')]) do
+  connected = begin
+    sql_output = sql.query('SHOW shared_preload_libraries;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe sql_output do
     its('output') { should include 'pgaudit' }
   end
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query('\\du;', [input('pg_db')]) do
-      its('output') { should match(//) }
+  log_dir = input('pg_audit_log_dir')
+  unless directory(log_dir).exist?
+    describe 'PostgreSQL audit log directory' do
+      skip "Audit logs are unavailable at #{log_dir}."
     end
+    next
+  end
 
-    describe command("grep -r \"AUDIT\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*pg_catalog.pg_roles.*$/) }
-    end
-  else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
-    end
+  # Tag the role listing from the STIG's \du example so an old read cannot satisfy this check.
+  marker = "saf_261863_#{SecureRandom.hex(6)}"
+  roles_sql = "SELECT /* #{marker} */ r.rolname, r.rolsuper, r.rolinherit, r.rolcreaterole, " \
+              'r.rolcreatedb, r.rolcanlogin, r.rolconnlimit, r.rolvaliduntil, r.rolreplication, r.rolbypassrls ' \
+              "FROM pg_catalog.pg_roles r WHERE r.rolname !~ '^pg_' ORDER BY 1;"
+  describe sql.query(roles_sql, [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/AUDIT: SESSION,.*READ,SELECT,.*#{marker}/) }
   end
 end

@@ -1,6 +1,6 @@
 control 'SV-261895' do
   title 'PostgreSQL must map the PKI-authenticated identity to an associated user account.'
-  desc 'The DOD standard for authentication is DOD-approved PKI certificates. Once a PKI certificate has been validated, it must be mapped to a PostgreSQL user account for the authenticated identity to be meaningful to PostgreSQL and useful for authorization decisions.'
+  desc "The #{input('org_name')[:acronym]} standard for authentication is #{input('org_name')[:acronym]}-approved PKI certificates. Once a PKI certificate has been validated, it must be mapped to a PostgreSQL user account for the authenticated identity to be meaningful to PostgreSQL and useful for authorization decisions."
   desc 'check', 'The Common Name (cn) attribute of the certificate will be compared to the requested database username and, if they match, the login will be allowed.
 
 To check the cn of the certificate, using openssl, do the following:
