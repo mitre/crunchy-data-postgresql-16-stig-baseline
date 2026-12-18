@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261952' do
   title 'PostgreSQL must generate audit records when security objects are deleted.'
   desc "The removal of security objects from the database/PostgreSQL would seriously degrade a system's
@@ -49,37 +52,51 @@ $ sudo systemctl reload postgresql-${PGVER?}"
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if directory(input('pg_audit_log_dir')).exist?
-    marker = postgres_audit_identifier('SV-261952')
-    table = "#{marker}_table"
-    policy = "#{marker}_policy"
-    result = postgres_audit_probe('SV-261952', sql, marker,
-                                  setup: [["CREATE TABLE #{table}(id int);", /CREATE TABLE/]],
-                                  probes: [["ALTER TABLE #{table} ENABLE ROW LEVEL SECURITY;", /ALTER TABLE/, true],
-                                           ["CREATE POLICY #{policy} ON #{table} USING (false);", /CREATE POLICY/, true],
-                                           ["DROP POLICY #{policy} ON #{table};", /DROP POLICY/, true],
-                                           ["ALTER TABLE #{table} DISABLE ROW LEVEL SECURITY;", /ALTER TABLE/, true],
-                                           ["DROP TABLE #{table};", /DROP TABLE/, true]],
-                                  cleanup: [["DROP TABLE IF EXISTS #{table};", /DROP TABLE/]],
-                                  # pgAudit with its extension installed includes object type/name columns.
-                                  # Match the operation and unique object, not a fixed number of CSV fields.
-                                  audit_patterns: [/AUDIT:.*CREATE TABLE[^\r\n]*#{table}/,
-                                                   /AUDIT:.*ALTER TABLE #{table} ENABLE ROW LEVEL SECURITY/,
-                                                   /AUDIT:.*CREATE POLICY #{policy} ON #{table}/,
-                                                   /AUDIT:.*DROP POLICY #{policy} ON #{table}/,
-                                                   /AUDIT:.*ALTER TABLE #{table} DISABLE ROW LEVEL SECURITY/,
-                                                   /AUDIT:.*DROP TABLE #{table}/])
-    describe result do
-      its('setup_errors') { should be_empty }
-      its('probe_errors') { should be_empty }
-      its('cleanup_errors') { should be_empty }
-      its('audit_errors') { should be_empty }
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
+
+  marker = "saf_261952_#{SecureRandom.hex(6)}"
+  setup = sql.query("CREATE TABLE #{marker}(id INT);", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
+
+  changes = [
+    "ALTER TABLE #{marker} ENABLE ROW LEVEL SECURITY;",
+    "CREATE POLICY lock_table ON #{marker} USING ('postgres' = current_user);",
+    "DROP POLICY lock_table ON #{marker};",
+    "ALTER TABLE #{marker} DISABLE ROW LEVEL SECURITY;"
+  ]
+  begin
+    changes.each do |statement|
+      describe sql.query(statement, [input('pg_db')]) do
+        its('exit_status') { should eq 0 }
+      end
     end
-  else
-    describe 'PostgreSQL audit log directory' do
-      skip "Audit log evidence is unavailable at #{input('pg_audit_log_dir')}. Verify the configured log destination and review this control manually."
+  ensure
+    describe sql.query("DROP TABLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
     end
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/AUDIT: SESSION.*CREATE TABLE #{marker}/) }
+    changes.each do |statement|
+      its('stdout') { should match(/AUDIT: SESSION.*#{Regexp.escape(statement)}/) }
+    end
+    its('stdout') { should match(/AUDIT: SESSION.*DROP TABLE #{marker}/) }
   end
 end

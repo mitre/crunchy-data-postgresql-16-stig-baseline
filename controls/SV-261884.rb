@@ -1,3 +1,5 @@
+require 'cgi'
+
 control 'SV-261884' do
   title 'Database objects (including but not limited to tables, indexes, storage, stored procedures, functions, triggers, links to software external to the DBMS, etc.) must be owned by database/PostgreSQL principals authorized for ownership.'
   desc "Within the database, object ownership implies full privileges to the owned object, including the privilege to assign access to the owned objects to other subjects. Database functions and procedures can be coded using definer's rights. This allows anyone who uses the object to perform the actions if they were the owner. If not properly managed, this can lead to privileged actions being taken by unauthorized individuals.
@@ -40,16 +42,44 @@ $ psql -c "ALTER SCHEMA test OWNER TO bob"'
   tag cci: ['CCI-001499']
   tag nist: ['CM-5 (6)']
 
-  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
-  databases = sql.query('SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate AND datallowconn;', [input('pg_db')])
-  describe databases do
-    its('exit_status') { should eq 0 }
-    its('lines') { should_not be_empty }
-  end
+  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  if databases.exit_status.zero?
-    databases.lines.each do |database|
-      describe sql.query(pg_unauthorized_owners_sql, [database]) do
+  databases_sql = 'SELECT pg_catalog.pg_get_userbyid(datdba), datname FROM pg_catalog.pg_database ' \
+                  'WHERE NOT datistemplate AND datallowconn;'
+  connected = begin
+    databases_query = sql.query(databases_sql, [input('pg_db')])
+    databases_query.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  databases_query.lines.each do |row|
+    database_owner, database = row.split('|', 2)
+    owners = [input('pg_owner'), *input('pg_superusers')]
+    # pg_database_owner represents the owner of this database.
+    owners << 'pg_database_owner' if owners.include?(database_owner)
+    allowed = owners.map { |name| "'#{name.gsub("'", "''")}'" }.join(',')
+
+    schemas_sql = 'SELECT n.nspname, pg_catalog.pg_get_userbyid(n.nspowner) ' \
+                  'FROM pg_catalog.pg_namespace n ' \
+                  "WHERE pg_catalog.pg_get_userbyid(n.nspowner) NOT IN (#{allowed});"
+
+    functions_sql = 'SELECT n.nspname, p.proname, pg_catalog.pg_get_userbyid(p.proowner) ' \
+                    'FROM pg_catalog.pg_proc p ' \
+                    'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace ' \
+                    "WHERE pg_catalog.pg_get_userbyid(p.proowner) NOT IN (#{allowed});"
+
+    objects_sql = 'SELECT n.nspname, c.relname, c.relkind, pg_catalog.pg_get_userbyid(c.relowner) ' \
+                  'FROM pg_catalog.pg_class c ' \
+                  'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
+                  "WHERE c.relkind IN ('r', 'p', 'i', 'I', 'S', 'v', 'm', 'f') " \
+                  "AND pg_catalog.pg_get_userbyid(c.relowner) NOT IN (#{allowed});"
+
+    db = CGI.escape(database).gsub('+', '%20')
+    [schemas_sql, functions_sql, objects_sql].each do |query|
+      describe sql.query(query, [db]) do
         its('exit_status') { should eq 0 }
         its('output') { should eq '' }
       end

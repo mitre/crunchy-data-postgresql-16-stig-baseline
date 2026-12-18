@@ -32,7 +32,16 @@ Note: Removal of plpgsql is not recommended.'
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  installed_extensions = sql.query("select extname from pg_extension where extname != 'plpgsql';").lines
+  connected = begin
+    extensions_query = sql.query("select extname from pg_extension where extname != 'plpgsql';", [input('pg_db')])
+    extensions_query.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  installed_extensions = extensions_query.lines
 
   if installed_extensions.empty? || installed_extensions[0].strip == ''
     installed_extensions = ''

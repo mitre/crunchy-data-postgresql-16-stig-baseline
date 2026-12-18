@@ -1,3 +1,5 @@
+require 'shellwords'
+
 control 'SV-261877' do
   title 'The audit information produced by PostgreSQL must be protected from unauthorized deletion.'
   desc 'If audit data were to become compromised, then competent forensic analysis and discovery of the true source of potentially malicious system activity is impossible to achieve.
@@ -74,22 +76,66 @@ $ chmod 0600 <log directory name>/*.log'
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('show logging_collector;', [input('pg_db')]) do
-    its('output') { should_not match(/off|false/i) }
+  connected = begin
+    destinations = sql.query('SHOW log_destination;', [input('pg_db')])
+    destinations.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  targets = destinations.output.downcase.delete('"').split(',').map(&:strip)
+  if targets.include?('syslog')
+    describe 'Syslog permissions' do
+      skip 'Verify root ownership and mode 0600 at the configured syslog destination.'
+    end
+  end
+  next if (targets & %w[stderr csvlog jsonlog]).empty?
+
+  collector = sql.query('SHOW logging_collector;', [input('pg_db')])
+  describe collector do
+    its('exit_status') { should eq 0 }
+  end
+  next unless collector.exit_status == 0
+
+  if collector.output == 'off'
+    describe 'PostgreSQL log permissions' do
+      skip 'Verify the owner and permissions where the service redirects stderr.'
+    end
+    next
   end
 
-  describe sql.query('show log_file_mode;', [input('pg_db')]) do
+  describe sql.query('SHOW log_file_mode;', [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
     its('output') { should cmp '0600' }
   end
 
-  describe directory(input('pg_log_dir')) do
+  log_dir = input('pg_log_dir')
+  log_dir = "./#{log_dir}" if log_dir.start_with?('-')
+  describe directory(log_dir) do
     it { should be_directory }
     it { should be_owned_by input('pg_owner') }
-    it { should be_grouped_into input('pg_owner') }
+    it { should be_grouped_into input('pg_group') }
     its('mode') { should cmp '0700' }
   end
 
-  describe command("find #{input('pg_log_dir')} -type f -perm 600 ! -perm 600 | wc -l") do
-    its('stdout.strip') { should eq '0' }
+  logs = command("find -H #{Shellwords.escape(log_dir)} -type f -print")
+  describe logs do
+    its('exit_status') { should eq 0 }
+  end
+  next unless logs.exit_status == 0
+
+  if logs.stdout.empty?
+    describe 'PostgreSQL log files' do
+      skip 'No files were found. Verify pg_log_dir and the active log destination.'
+    end
+  end
+
+  logs.stdout.lines(chomp: true).each do |path|
+    describe file(path) do
+      it { should be_owned_by input('pg_owner') }
+      its('mode') { should cmp '0600' }
+    end
   end
 end

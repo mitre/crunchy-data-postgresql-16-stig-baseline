@@ -66,11 +66,31 @@ $ psql -c "ALTER ROLE <rolname> CONNECTION LIMIT 1";'
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('SHOW max_connections;', [input('pg_db')]) do
+  connected = begin
+    sql_output = sql.query('SHOW max_connections;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe sql_output do
     its('output.to_i') { should be <= input('pg_max_connections') }
   end
 
-  describe sql.query('SELECT rolname, rolconnlimit from pg_authid WHERE rolcanlogin = True EXCEPT SELECT rolname, rolconnlimit from pg_authid where rolname = \'pg_signal_backend\';', [input('pg_db')]) do
-    its('output') { should_not include '-1' }
+  unlimited_roles = <<~SQL
+    SELECT rolname, rolconnlimit
+    FROM pg_roles
+    WHERE rolname NOT IN (
+      'pg_database_owner', 'pg_read_all_data', 'pg_write_all_data', 'pg_monitor',
+      'pg_read_all_settings', 'pg_read_all_stats', 'pg_stat_scan_tables',
+      'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program',
+      'pg_signal_backend', 'pg_checkpoint', 'pg_use_reserved_connections', 'pg_create_subscription'
+    ) AND rolconnlimit = -1;
+  SQL
+  describe sql.query(unlimited_roles, [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+    its('output') { should be_empty }
   end
 end

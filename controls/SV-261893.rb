@@ -75,12 +75,18 @@ $ sudo systemctl reload postgresql-${PGVER?})
   tag cci: ['CCI-000185']
   tag nist: ['IA-5 (2) (a)', 'IA-5 (2) (b) (1)']
 
-  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  ssl_crl_file_query = sql.query('SHOW ssl_crl_file;', [input('pg_db')])
+  connected = begin
+    ssl_crl_file_query = sql.query('SHOW ssl_crl_file;', [input('pg_db')])
+    ssl_crl_file_query.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
   describe ssl_crl_file_query do
-    its('exit_status') { should eq 0 }
     its('output') { should_not eq '' }
   end
 
@@ -88,19 +94,23 @@ $ sudo systemctl reload postgresql-${PGVER?})
 
   # PostgreSQL permits either an absolute filename or a path relative to PGDATA.
   # An unset CRL remains a finding; do not substitute a file it is not using.
-  if ssl_crl_file_query.exit_status == 0 && !ssl_crl_file.empty?
+  unless ssl_crl_file.empty?
     ssl_crl_path = File.expand_path(ssl_crl_file, input('pg_data_dir'))
     describe file(ssl_crl_path) do
       it { should be_file }
     end
   end
 
-  describe.one do
-    describe postgres_hba_conf(input('pg_hba_conf_file')).where { type == 'hostssl' } do
-      its('auth_method') { should include 'cert' }
-    end
-    describe postgres_hba_conf(input('pg_hba_conf_file')).where { type == 'hostssl' } do
-      its('auth_params') { should match [/clientcert=1.*/] }
-    end
+  # PostgreSQL 16 reports cert authentication as clientcert=verify-full.
+  hostssl_sql = <<~SQL
+    SELECT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_hba_file_rules
+      WHERE type = 'hostssl' AND error IS NULL
+        AND options && ARRAY['clientcert=verify-ca', 'clientcert=verify-full']
+    );
+  SQL
+  describe sql.query(hostssl_sql, [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
+    its('output') { should eq 't' }
   end
 end

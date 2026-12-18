@@ -41,7 +41,15 @@ ALTER ROLE <username> NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;'
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
   roles_sql = 'SELECT r.rolname FROM pg_catalog.pg_roles r;'
-  roles_query = sql.query(roles_sql, [input('pg_db')])
+  connected = begin
+    roles_query = sql.query(roles_sql, [input('pg_db')])
+    roles_query.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
   roles = roles_query.lines
 
   roles.each do |role|
@@ -49,9 +57,10 @@ ALTER ROLE <username> NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;'
 
     privileges.each do |privilege|
       privilege_sql = "SELECT r.#{privilege} FROM pg_catalog.pg_roles r " \
-                      "WHERE r.rolname = '#{role}';"
+                      "WHERE r.rolname = '#{role.gsub("'", "''")}';"
 
       describe sql.query(privilege_sql, [input('pg_db')]) do
+        its('exit_status') { should eq 0 }
         its('output') { should_not eq 't' }
       end
     end

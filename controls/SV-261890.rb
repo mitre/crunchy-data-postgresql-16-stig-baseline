@@ -59,23 +59,54 @@ For more information on pg_hba.conf, refer to the official documentation: https:
 
   roles_sql = 'SELECT r.rolname FROM pg_catalog.pg_roles r;'
 
-  describe sql.query(roles_sql, [input('pg_db')]) do
-    its('lines.sort') { should cmp input('pg_users').sort }
+  connected = begin
+    sql_output = sql.query(roles_sql, [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  users = input('pg_users').reject(&:empty?)
+  if users.empty?
+    describe 'Authorized PostgreSQL roles' do
+      skip 'Provide the documented role list in pg_users and verify individual authentication for shared accounts.'
+    end
+  else
+    describe sql_output do
+      its('lines.sort') { should eq users.sort }
+    end
   end
 
-  describe postgres_hba_conf(input('pg_hba_conf_file')).where { type == 'local' } do
-    its('user.uniq') { should cmp input('pg_owner') }
-    its('auth_method.uniq') { should_not include 'trust' }
+  hba = postgres_hba_conf(input('pg_hba_conf_file'))
+  describe hba do
+    its('type') { should_not be_empty }
   end
 
-  describe postgres_hba_conf(input('pg_hba_conf_file')).where { database == 'replication' } do
-    its('type.uniq') { should cmp 'host' }
-    its('address.uniq.sort') { should cmp input('pg_replicas').sort }
-    its('user.uniq') { should cmp 'replication' }
-    its('auth_method.uniq') { should be_in input('approved_auth_methods') }
+  # Reject rules deny access, so they do not need an approved authentication method.
+  access = hba.where { auth_method != 'reject' }
+  describe access.where { type == 'local' } do
+    its('user.uniq') { should be_in input('pg_superusers') }
+    its('auth_method') { should_not include 'trust' }
   end
 
-  describe postgres_hba_conf(input('pg_hba_conf_file')).where { type == 'host' } do
-    its('auth_method.uniq') { should be_in input('approved_auth_methods') }
+  replicas = input('pg_replicas').reject(&:empty?)
+  replication = access.where { database == 'replication' }
+  unless replicas.empty? && replication.entries.empty?
+    describe replication do
+      its('type') { should all(match(/\Ahost/)) }
+      its('address.uniq.sort') { should eq replicas.sort }
+      its('user.uniq') { should eq ['replication'] }
+    end
+  end
+
+  approved = input('approved_auth_methods')
+  unapproved = access.where do
+    (type.start_with?('host') || database == 'replication') &&
+      !approved.include?(auth_method) && !approved.include?("#{auth_method} #{auth_params}")
+  end
+  describe unapproved do
+    its('auth_method') { should be_empty }
   end
 end

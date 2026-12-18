@@ -40,7 +40,16 @@ INSERT INTO accounts(username, password) VALUES ('bob', crypt('a_secure_password
 
   pgcrypto_sql = "SELECT * FROM pg_available_extensions where name='pgcrypto'"
 
-  describe sql.query(pgcrypto_sql, [input('pg_db')]) do
-    its('output') { should_not eq '' }
+  connected = begin
+    sql_output = sql.query(pgcrypto_sql, [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe sql_output do
+    its('output') { should match(/^pgcrypto\|/) }
   end
 end

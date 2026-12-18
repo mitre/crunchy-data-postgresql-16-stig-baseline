@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261951' do
   title 'PostgreSQL must generate audit records when unsuccessful attempts to delete privileges/permissions occur.'
   desc 'Failed attempts to change the permissions, privileges, and roles granted to users and roles must be tracked. Without an audit trail, unauthorized attempts to elevate or restrict privileges could go undetected.
@@ -39,25 +42,42 @@ for instructions on enabling logging.'
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if directory(input('pg_audit_log_dir')).exist?
-    marker = postgres_audit_identifier('SV-261951')
-    victim = "#{marker}_victim"
-    result = postgres_audit_probe('SV-261951', sql, marker,
-                                  setup: [["CREATE ROLE #{marker};", /CREATE ROLE/], ["CREATE ROLE #{victim};", /CREATE ROLE/]],
-                                  probes: [["SET ROLE #{marker}; DROP ROLE #{victim};", /ERROR:\s+permission denied to drop role/, false]],
-                                  cleanup: [["DROP ROLE IF EXISTS #{victim};", /DROP ROLE/], ["DROP ROLE IF EXISTS #{marker};", /DROP ROLE/]],
-                                  audit_patterns: [/permission denied to drop role/])
-    describe result do
-      its('setup_errors') { should be_empty }
-      its('probe_errors') { should be_empty }
-      its('cleanup_errors') { should be_empty }
-      its('audit_errors') { should be_empty }
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
+
+  marker = "saf_261951_#{SecureRandom.hex(6)}"
+  target = "#{marker}_target"
+  setup = sql.query("CREATE ROLE #{marker}; CREATE ROLE #{target};", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
+
+  # Keep LOGIN confined to this transaction, even if the privilege change succeeds.
+  begin
+    describe sql.query("BEGIN; ALTER ROLE #{target} LOGIN; SET ROLE #{marker}; ALTER ROLE #{target} NOLOGIN; ROLLBACK;", [input('pg_db')]) do
+      its('exit_status') { should_not eq 0 }
+      its('output') { should match(/ERROR:\s+permission denied to alter role/) }
     end
-  else
-    describe 'PostgreSQL audit log directory' do
-      skip "Audit log evidence is unavailable at #{input('pg_audit_log_dir')}. Verify the configured log destination and review this control manually."
+  ensure
+    describe sql.query("DROP ROLE #{target}, #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
     end
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/(?:STATEMENT:|ERROR,42501,).*ALTER ROLE #{target} NOLOGIN/) }
   end
 end

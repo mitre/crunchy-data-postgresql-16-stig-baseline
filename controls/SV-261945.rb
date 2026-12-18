@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261945' do
   title 'PostgreSQL must generate audit records when unsuccessful attempts to modify privileges/permissions occur.'
   desc 'Failed attempts to change the permissions, privileges, and roles granted to users and roles must be tracked. Without an audit trail, unauthorized attempts to elevate or restrict privileges could go undetected.
@@ -40,27 +43,46 @@ All denials are logged by default if logging is enabled. To ensure logging is en
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if directory(input('pg_audit_log_dir')).exist?
-    marker = postgres_audit_identifier('SV-261945')
-    table = "#{marker}_table"
-    result = postgres_audit_probe('SV-261945', sql, marker,
-                                  setup: [["CREATE ROLE #{marker};", /CREATE ROLE/], ["CREATE TABLE #{table}(id int);", /CREATE TABLE/]],
-                                  probes: [["SET ROLE #{marker}; GRANT ALL PRIVILEGES ON #{table} TO #{marker};", /ERROR:\s+permission denied for (?:table|relation) #{table}/, false],
-                                           ["SET ROLE #{marker}; REVOKE ALL PRIVILEGES ON #{table} FROM #{marker};", /ERROR:\s+permission denied for (?:table|relation) #{table}/, false]],
-                                  cleanup: [["DROP TABLE IF EXISTS #{table};", /DROP TABLE/], ["DROP ROLE IF EXISTS #{marker};", /DROP ROLE/]],
-                                  audit_patterns: [/#{marker}_1[\s\S]*permission denied for (?:table|relation) #{table}/,
-                                                   /#{marker}_2[\s\S]*permission denied for (?:table|relation) #{table}/])
-    describe result do
-      its('setup_errors') { should be_empty }
-      its('probe_errors') { should be_empty }
-      its('cleanup_errors') { should be_empty }
-      its('audit_errors') { should be_empty }
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
+
+  marker = "saf_261945_#{SecureRandom.hex(6)}"
+  table = "#{marker}_table"
+  setup = sql.query("CREATE ROLE #{marker}; CREATE TABLE #{table}(id INT);", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
+
+  attempts = ["GRANT ALL PRIVILEGES ON #{table} TO #{marker};", "REVOKE ALL PRIVILEGES ON #{table} FROM #{marker};"]
+  begin
+    attempts.each do |statement|
+      describe sql.query("SET ROLE #{marker}; #{statement}", [input('pg_db')]) do
+        its('exit_status') { should_not eq 0 }
+        its('output') { should match(/ERROR:\s+permission denied for (relation|table) #{table}/) }
+      end
     end
-  else
-    describe 'PostgreSQL audit log directory' do
-      skip "Audit log evidence is unavailable at #{input('pg_audit_log_dir')}. Verify the configured log destination and review this control manually."
+  ensure
+    describe sql.query("DROP TABLE #{table}; DROP ROLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
+    end
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    attempts.each do |statement|
+      its('stdout') { should match(/(?:STATEMENT:|ERROR,42501,).*#{Regexp.escape(statement)}/) }
     end
   end
 end

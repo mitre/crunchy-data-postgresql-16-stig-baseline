@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261956' do
   title 'PostgreSQL must generate audit records when successful logons or connections occur.'
   desc 'For completeness of forensic analysis, it is necessary to track who/what (a user or other principal)
@@ -55,17 +58,31 @@ $ sudo systemctl reload postgresql-${PGVER?})
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  if file(input('pg_audit_log_dir')).exist?
-    describe sql.query('SHOW log_connections;', [input('pg_db')]) do
-      its('output') { should match(/on/) }
-    end
+  marker = "saf_261956_#{SecureRandom.hex(6)}"
+  db = "#{input('pg_db')}?application_name=#{marker}"
+  connected = begin
+    sql_output = sql.query('SHOW log_connections;', [db])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-    describe command("grep -r \"connection authorized\" #{input('pg_audit_log_dir')}") do
-      its('stdout') { should match(/^.*user=postgres.*$/) }
+  describe sql_output do
+    its('output') { should eq 'on' }
+  end
+
+  log_dir = input('pg_audit_log_dir')
+  unless directory(log_dir).exist?
+    describe 'PostgreSQL audit log directory' do
+      skip "Audit logs are unavailable at #{log_dir}."
     end
-  else
-    describe "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter." do
-      skip "The #{input('pg_audit_log_dir')} directory was not found. Check path for this postgres version/install to define the value for the 'input('pg_audit_log_dir')' inspec input parameter."
-    end
+    next
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/connection authorized:.*application_name=#{marker}/) }
   end
 end

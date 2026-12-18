@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261870' do
   title 'PostgreSQL must produce audit records containing sufficient information to establish the outcome (success or
   failure) of the events.'
@@ -86,65 +89,83 @@ $ sudo systemctl reload postgresql-${PGVER?})
   tag cci: ['CCI-000134']
   tag nist: ['AU-3', 'AU-3 e']
 
-  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  marker = postgres_audit_identifier('SV-261870')
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
+
+  marker = "saf_261870_#{SecureRandom.hex(6)}"
   table = "#{marker}_table"
   role = "#{marker}_role"
-  audit = postgres_audit_probe(
-    'audit event outcomes', sql, marker,
-    setup: [
-      ["CREATE TABLE #{table}(id INT);", /CREATE TABLE/],
-      ["CREATE ROLE #{role} NOLOGIN;", /CREATE ROLE/]
-    ],
-    probes: [
-      ["INSERT INTO #{table}(id) VALUES (0);", /INSERT 0 1/, true],
-      ["ALTER TABLE #{table} ADD COLUMN name text;", /ALTER TABLE/, true],
-      ["UPDATE #{table} SET id = 1 WHERE id = 0;", /UPDATE 1/, true],
-      ["SET ROLE #{role}; INSERT INTO #{table}(id) VALUES (1);", /ERROR:\s+permission denied for (relation|table) #{table}/, false],
-      ["SET ROLE #{role}; ALTER TABLE #{table} DROP COLUMN name;", /ERROR:\s+must be owner of (relation|table) #{table}/, false],
-      ["SET ROLE #{role}; UPDATE #{table} SET id = 0 WHERE id = 1;", /ERROR:\s+permission denied for (relation|table) #{table}/, false]
-    ],
-    cleanup: [
-      ["DROP TABLE IF EXISTS #{table};", /DROP TABLE/],
-      ["DROP ROLE IF EXISTS #{role};", /DROP ROLE/]
-    ],
-    audit_patterns: [
-      /AUDIT:.*CREATE TABLE.*#{table}/,
-      /AUDIT:.*INSERT.*#{table}/,
-      /AUDIT:.*ALTER TABLE.*#{table}/,
-      /AUDIT:.*UPDATE.*#{table}/,
-      /permission denied for (relation|table) #{table}/,
-      /must be owner of (relation|table) #{table}/,
-      /AUDIT:.*DROP TABLE.*#{table}/
-    ]
-  )
+  setup = sql.query("CREATE TABLE #{table}(id INT); CREATE ROLE #{role};", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
 
-  describe audit do
-    its('setup_errors') { should be_empty }
-    its('probe_errors') { should be_empty }
-    its('cleanup_errors') { should be_empty }
-    its('audit_errors') { should be_empty }
+  changes = {
+    "INSERT INTO #{table}(id) VALUES (0);" => 'INSERT 0 1',
+    "ALTER TABLE #{table} ADD COLUMN name text;" => 'ALTER TABLE',
+    "UPDATE #{table} SET id = 1 WHERE id = 0;" => 'UPDATE 1'
+  }
+  denials = {
+    "INSERT INTO #{table}(id) VALUES (1);" => 'permission denied for',
+    "ALTER TABLE #{table} DROP COLUMN name;" => 'must be owner of',
+    "UPDATE #{table} SET id = 0 WHERE id = 1;" => 'permission denied for'
+  }
+  begin
+    changes.each do |statement, expected|
+      describe sql.query(statement, [input('pg_db')]) do
+        its('exit_status') { should eq 0 }
+        its('output') { should eq expected }
+      end
+    end
+
+    denials.each do |statement, error|
+      describe sql.query("SET ROLE #{role}; #{statement}", [input('pg_db')]) do
+        its('exit_status') { should_not eq 0 }
+        its('output') { should match(/ERROR:\s+#{error} (?:relation|table) #{table}/) }
+      end
+    end
+  ensure
+    describe sql.query("DROP TABLE #{table}; DROP ROLE #{role};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
+    end
   end
 
-  describe sql.query('show pgaudit.log_catalog', [input('pg_db')]) do
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
     its('exit_status') { should eq 0 }
-    its('output') { should_not match(/off|false/i) }
+    its('stdout') { should match(/AUDIT: SESSION.*CREATE TABLE #{table}/) }
+    changes.each_key do |statement|
+      its('stdout') { should match(/AUDIT: SESSION.*#{Regexp.escape(statement)}/) }
+    end
+    denials.each_key do |statement|
+      its('stdout') { should match(/(?:STATEMENT:|ERROR,42501,).*#{Regexp.escape(statement)}/) }
+    end
+    its('stdout') { should match(/AUDIT: SESSION.*DROP TABLE #{table}/) }
   end
 
-  describe sql.query('show pgaudit.log_level', [input('pg_db')]) do
-    its('exit_status') { should eq 0 }
-    its('output') { should eq 'log' }
-  end
-
-  describe sql.query('show pgaudit.log_parameter', [input('pg_db')]) do
-    its('exit_status') { should eq 0 }
-    its('output') { should_not match(/off|false/i) }
-  end
-
-  describe sql.query('show pgaudit.log_statement_once', [input('pg_db')]) do
-    its('exit_status') { should eq 0 }
-    its('output') { should eq 'off' }
+  {
+    'pgaudit.log_catalog' => 'on',
+    'pgaudit.log_level' => 'log',
+    'pgaudit.log_parameter' => 'on',
+    'pgaudit.log_statement_once' => 'off',
+    'log_error_verbosity' => 'default',
+    'log_duration' => 'on'
+  }.each do |setting, expected|
+    describe sql.query("SHOW #{setting};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
+      its('output') { should eq expected }
+    end
   end
 
   audit_classes = sql.query('SHOW pgaudit.log;', [input('pg_db')])
@@ -152,30 +173,13 @@ $ sudo systemctl reload postgresql-${PGVER?})
     its('exit_status') { should eq 0 }
   end
 
-  # pgAudit accepts a class set: order is immaterial, "all" enables every class,
-  # and a leading minus excludes a class. Require each class in the STIG fix.
-  configured_classes = audit_classes.output.downcase.split(',').map(&:strip)
-  all_classes = %w[ddl read role write function misc misc_set]
-  enabled_classes = configured_classes.include?('all') ? all_classes : configured_classes
-  excluded_classes = configured_classes.grep(/\A-/).flat_map do |name|
-    name == '-all' ? all_classes : name.delete_prefix('-')
-  end
-  enabled_classes -= excluded_classes
-  %w[ddl role read write].each do |required_class|
-    describe "Enabled pgAudit class #{required_class}" do
-      subject { enabled_classes }
-      it { should include required_class }
-    end
-  end
-
-  # SHOW includes postgresql.auto.conf, include files, and database/role overrides.
-  describe sql.query('SHOW log_error_verbosity;', [input('pg_db')]) do
-    its('exit_status') { should eq 0 }
-    its('output') { should eq 'default' }
-  end
-
-  describe sql.query('SHOW log_duration;', [input('pg_db')]) do
-    its('exit_status') { should eq 0 }
-    its('output') { should eq 'on' }
+  # pgAudit supports "all" and exclusions such as "-write".
+  classes = audit_classes.output.downcase.split(',').map(&:strip)
+  required = %w[ddl role read write]
+  enabled = classes.include?('all') ? required : classes
+  excluded = classes.grep(/\A-/).map { |name| name.delete_prefix('-') }
+  describe 'Enabled pgAudit classes' do
+    subject { excluded.include?('all') ? [] : enabled - excluded }
+    it { should include(*required) }
   end
 end

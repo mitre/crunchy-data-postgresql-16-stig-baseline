@@ -47,7 +47,16 @@ Deploy NSA-approved encrypting devices to protect the server on the network.'
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('SHOW ssl;', [input('pg_db')]) do
-    its('output') { should match(/on|true/i) }
+  connected = begin
+    sql_output = sql.query('SHOW ssl;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe sql_output do
+    its('output') { should eq 'on' }
   end
 end

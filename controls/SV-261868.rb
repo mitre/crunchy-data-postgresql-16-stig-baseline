@@ -46,11 +46,21 @@ $ sudo systemctl reload postgresql-${PGVER?}"
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  log_line_prefix_escapes = %w[%m %u %d %s]
+  connected = begin
+    sql_output = sql.query('SHOW log_line_prefix;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  log_line_prefix_escapes.each do |escape|
-    describe sql.query('SHOW log_line_prefix;', [input('pg_db')]) do
-      its('output') { should include escape }
+  describe 'PostgreSQL log_line_prefix' do
+    # Ignore literal percent signs and field padding, such as %-12u.
+    subject { sql_output.output.gsub('%%', '').gsub(/%-?\d+/, '%') }
+
+    %w[%m %u %d %s].each do |field|
+      it { should include field }
     end
   end
 end

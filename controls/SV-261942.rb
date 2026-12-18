@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261942' do
   title 'PostgreSQL must generate audit records when privileges/permissions are added.'
   desc 'Changes in the permissions, privileges, and roles granted to users and roles must be tracked. Without an audit trail, unauthorized elevation or restriction of privileges could go undetected. Elevated privileges give users access to information and functionality that they should not have; restricted privileges wrongly deny access to authorized users.
@@ -57,27 +60,44 @@ $ sudo systemctl reload postgresql-${PGVER?}"
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if directory(input('pg_audit_log_dir')).exist?
-    marker = postgres_audit_identifier('SV-261942')
-    database = %("#{input('pg_db').gsub('"', '""')}")
-    result = postgres_audit_probe('SV-261942', sql, marker,
-                                  setup: [["CREATE ROLE #{marker};", /CREATE ROLE/]],
-                                  probes: [["GRANT CONNECT ON DATABASE #{database} TO #{marker};", /GRANT/, true],
-                                           ["REVOKE CONNECT ON DATABASE #{database} FROM #{marker};", /REVOKE/, true]],
-                                  cleanup: [["DROP ROLE IF EXISTS #{marker};", /DROP ROLE/]],
-                                  audit_patterns: [/AUDIT:.*GRANT CONNECT ON DATABASE .* TO #{marker}/,
-                                                   /AUDIT:.*REVOKE CONNECT ON DATABASE .* FROM #{marker}/])
-    describe result do
-      its('setup_errors') { should be_empty }
-      its('probe_errors') { should be_empty }
-      its('cleanup_errors') { should be_empty }
-      its('audit_errors') { should be_empty }
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
+
+  marker = "saf_261942_#{SecureRandom.hex(6)}"
+  database = %("#{input('pg_db').gsub('"', '""')}")
+  setup = sql.query("CREATE ROLE #{marker};", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
+
+  # Roll back the grant even if the revoke fails, so the test role can be dropped.
+  begin
+    changes = "BEGIN; GRANT CONNECT ON DATABASE #{database} TO #{marker}; " \
+              "REVOKE CONNECT ON DATABASE #{database} FROM #{marker}; ROLLBACK;"
+    describe sql.query(changes, [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
     end
-  else
-    describe 'PostgreSQL audit log directory' do
-      skip "Audit log evidence is unavailable at #{input('pg_audit_log_dir')}. Verify the configured log destination and review this control manually."
+  ensure
+    describe sql.query("DROP ROLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
     end
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/AUDIT: SESSION,\d+,\d+,ROLE,GRANT,.*TO #{marker}/) }
+    its('stdout') { should match(/AUDIT: SESSION,\d+,\d+,ROLE,REVOKE,.*FROM #{marker}/) }
   end
 end

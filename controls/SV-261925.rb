@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261925' do
   title 'PostgreSQL must produce audit records of its enforcement of access restrictions associated with changes
 	to the configuration of PostgreSQL or database(s).'
@@ -51,24 +54,41 @@ All denials are logged by default if logging is enabled. To ensure logging is en
   tag cci: ['CCI-001814', 'CCI-003938']
   tag nist: ['CM-5 (1)', 'CM-5 (1) (b)']
 
-  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  if directory(input('pg_audit_log_dir')).exist?
-    marker = postgres_audit_identifier('SV-261925')
-    result = postgres_audit_probe('SV-261925', sql, marker,
-                                  setup: [["CREATE ROLE #{marker};", /CREATE ROLE/]],
-                                  probes: [["SET ROLE #{marker}; SET pgaudit.role = '#{marker}';", /ERROR:\s+permission denied to set parameter "pgaudit.role"/, false]],
-                                  cleanup: [["DROP ROLE IF EXISTS #{marker};", /DROP ROLE/]],
-                                  audit_patterns: [/permission denied to set parameter ["']{1,2}pgaudit\.role["']{1,2}/])
-    describe result do
-      its('setup_errors') { should be_empty }
-      its('probe_errors') { should be_empty }
-      its('cleanup_errors') { should be_empty }
-      its('audit_errors') { should be_empty }
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
+
+  marker = "saf_261925_#{SecureRandom.hex(6)}"
+  setup = sql.query("CREATE ROLE #{marker};", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
+
+  begin
+    statement = "SET ROLE #{marker}; SET pgaudit.role='test';"
+    describe sql.query(statement, [input('pg_db')]) do
+      its('exit_status') { should_not eq 0 }
+      its('output') { should match(/ERROR:\s+permission denied to set parameter "pgaudit\.role"/) }
     end
-  else
-    describe 'PostgreSQL audit log directory' do
-      skip "Audit log evidence is unavailable at #{input('pg_audit_log_dir')}. Verify the configured log destination and review this control manually."
+  ensure
+    describe sql.query("DROP ROLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
     end
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/(?:STATEMENT:|ERROR,42501,).*#{Regexp.escape(statement)}/) }
   end
 end

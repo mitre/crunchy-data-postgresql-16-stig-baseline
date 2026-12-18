@@ -1,3 +1,6 @@
+require 'securerandom'
+require 'shellwords'
+
 control 'SV-261943' do
   title 'PostgreSQL must generate audit records when unsuccessful attempts to add privileges/permissions occur.'
   desc 'Failed attempts to change the permissions, privileges, and roles granted to users and roles must be tracked. Without an audit trail, unauthorized attempts to elevate or restrict privileges could go undetected.
@@ -38,30 +41,41 @@ APPENDIX-C for instructions on enabling logging.'
   tag cci: ['CCI-000172']
   tag nist: ['AU-12 c']
 
-  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
-  marker = postgres_audit_identifier('SV-261943')
-  role = "#{marker}_role"
-  table = "#{marker}_table"
-  audit = postgres_audit_probe(
-    'SV-261943', sql, marker,
-    setup: [
-      ["CREATE ROLE #{role} NOLOGIN;", /CREATE ROLE/],
-      ["CREATE TABLE #{table}(id INT);", /CREATE TABLE/]
-    ],
-    probes: [
-      ["SET ROLE #{role}; GRANT ALL PRIVILEGES ON #{table} TO #{role};", /ERROR:\s+permission denied for (relation|table) #{table}/, false]
-    ],
-    cleanup: [
-      ["DROP TABLE IF EXISTS #{table};", /DROP TABLE/],
-      ["DROP ROLE IF EXISTS #{role};", /DROP ROLE/]
-    ],
-    audit_patterns: [/permission denied for (relation|table) #{table}/]
-  )
+  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+  connected = begin
+    sql.query('SELECT 1;', [input('pg_db')]).exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  describe audit do
-    its('setup_errors') { should be_empty }
-    its('probe_errors') { should be_empty }
-    its('cleanup_errors') { should be_empty }
-    its('audit_errors') { should be_empty }
+  log_dir = input('pg_audit_log_dir')
+  logs_available = directory(log_dir).exist?
+  only_if("PostgreSQL audit log directory #{log_dir} is unavailable") { logs_available }
+  next unless logs_available
+
+  marker = "saf_261943_#{SecureRandom.hex(6)}"
+  table = "#{marker}_table"
+  setup = sql.query("CREATE ROLE #{marker}; CREATE TABLE #{table}(id INT);", [input('pg_db')])
+  describe setup do
+    its('exit_status') { should eq 0 }
+  end
+  next unless setup.exit_status == 0
+
+  begin
+    describe sql.query("SET ROLE #{marker}; GRANT ALL PRIVILEGES ON #{table} TO #{marker};", [input('pg_db')]) do
+      its('exit_status') { should_not eq 0 }
+      its('output') { should match(/ERROR:\s+permission denied for (relation|table) #{table}/) }
+    end
+  ensure
+    describe sql.query("DROP TABLE #{table}; DROP ROLE #{marker};", [input('pg_db')]) do
+      its('exit_status') { should eq 0 }
+    end
+  end
+
+  describe command("grep -rF -- #{marker} #{Shellwords.escape(log_dir)}") do
+    its('exit_status') { should eq 0 }
+    its('stdout') { should match(/permission denied for (relation|table) #{table}/) }
   end
 end

@@ -50,44 +50,30 @@ For more information on configuring PostgreSQL to use SSL, refer to supplementar
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  settings = %w[ssl_cert_file ssl_key_file ssl_ca_file ssl_crl_file]
+  files_sql = <<~SQL
+    SELECT setting FROM pg_catalog.pg_settings
+    WHERE name IN ('ssl_ca_file', 'ssl_cert_file', 'ssl_crl_file', 'ssl_key_file')
+      AND setting <> '';
+  SQL
+  connected = begin
+    files = sql.query(files_sql, [input('pg_db')])
+    files.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
 
-  settings.each do |setting|
-    file_query = sql.query("SHOW #{setting};", [input('pg_db')])
-    file = file_query.output
+  # PostgreSQL reports default server.crt and server.key paths even when SSL is off.
+  directories = files.lines.filter_map do |setting|
+    path = File.absolute_path(setting, input('pg_data_dir'))
+    File.dirname(path) if file(path).file?
+  end
+  only_if('No configured PKI files were found. Review private key storage manually.') { !directories.empty? }
 
-    if file.empty?
-      name = ''
-      ext = ''
-
-      case setting
-      when /cert/
-        name = 'server'
-        ext = 'crt'
-      when /key/
-        name = 'server'
-        ext = 'key'
-      when /ca/
-        name = 'root'
-        ext = 'crt'
-      when /crl/
-        name = 'root'
-        ext = 'crl'
-      end
-
-      file = "#{input('pg_data_dir')}/#{name}.#{ext}"
-    elsif File.dirname(file) == '.'
-      file = "#{input('pg_data_dir')}/#{file}"
-    end
-
-    describe file(file) do
-      it { should be_file }
-    end
-
-    directory = File.dirname(file)
-
-    describe directory(directory) do
-      its('owner') { should match(/root|#{pg_owner}/) }
+  directories.uniq.each do |path|
+    describe directory(path) do
+      its('owner') { should be_in ['root', pg_owner] }
       its('mode') { should cmp '0700' }
     end
   end

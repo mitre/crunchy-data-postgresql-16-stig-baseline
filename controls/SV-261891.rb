@@ -47,7 +47,16 @@ $ sudo systemctl restart postgresql-${PGVER?})
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('SHOW password_encryption;', [input('pg_db')]) do
+  connected = begin
+    sql_output = sql.query('SHOW password_encryption;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe sql_output do
     its('output') { should eq 'scram-sha-256' }
   end
 
@@ -55,6 +64,7 @@ $ sudo systemctl restart postgresql-${PGVER?})
                   "WHERE passwd IS NULL OR passwd NOT LIKE 'SCRAM-SHA-256$%';"
 
   describe sql.query(passwords_sql, [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
     its('output') { should eq '' }
   end
 end

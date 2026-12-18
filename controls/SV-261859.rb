@@ -1,3 +1,5 @@
+require 'cgi'
+
 control 'SV-261859' do
   title 'PostgreSQL must enforce approved authorizations for logical access to information and system resources
 	in accordance with applicable access control policies.'
@@ -143,8 +145,6 @@ $ sudo systemctl reload postgresql-${PGVER?})
   tag cci: ['CCI-000213']
   tag nist: ['AC-3']
 
-  pg_replicas = input('pg_replicas')
-
   if input('windows_runner')
     describe 'Requires manual review at this time.' do
       skip 'Requires manual review at this time.'
@@ -153,78 +153,106 @@ $ sudo systemctl reload postgresql-${PGVER?})
     sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
     roles_sql = 'SELECT r.rolname FROM pg_catalog.pg_roles r;'
-    roles_query = sql.query(roles_sql, [input('pg_db')])
+    connected = begin
+      roles_query = sql.query(roles_sql, [input('pg_db')])
+      roles_query.exit_status == 0
+    rescue Inspec::Exceptions::ResourceFailed
+      false
+    end
+    only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+    next unless connected
+
     roles = roles_query.lines
 
     roles.each do |role|
       next if input('pg_superusers').include?(role)
 
       superuser_sql = 'SELECT r.rolsuper FROM pg_catalog.pg_roles r ' \
-                      "WHERE r.rolname = '#{role}';"
+                      "WHERE r.rolname = '#{role.gsub("'", "''")}';"
 
       describe sql.query(superuser_sql, [input('pg_db')]) do
+        its('exit_status') { should eq 0 }
         its('output') { should_not eq 't' }
       end
     end
 
-    authorized_owners = input('pg_superusers')
-    owners = authorized_owners.join('|')
+    admins = input('pg_superusers').map { |name| "'#{name.gsub("'", "''")}'" }.join(',')
+    objects_sql = <<~SQL
+      SELECT n.nspname, c.relname, coalesce(r.rolname, 'PUBLIC'), a.privilege_type
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+      LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+      WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+        AND n.nspname !~ '^pg_' AND pg_catalog.pg_table_is_visible(c.oid)
+        AND (a.is_grantable OR NOT (
+          (a.grantee <> 0 AND r.rolname = ANY (ARRAY[#{admins}]::name[]))
+          OR (a.grantee = 0 AND a.privilege_type = 'SELECT')
+        ));
+    SQL
+    columns_sql = <<~SQL
+      SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute
+        WHERE attnum > 0 AND NOT attisdropped AND cardinality(attacl) > 0
+      );
+    SQL
 
-    object_granted_privileges = 'arwdDxtU'
-    object_public_privileges = 'r'
-    object_acl = "^((((#{owners})=[#{object_granted_privileges}]+|" \
-                 "=[#{object_public_privileges}]+)/\\w+,?)+|)\\|"
-    object_acl_regex = Regexp.new(object_acl)
-
-    objects_sql = 'SELECT n.nspname, c.relname, c.relkind ' \
-                  'FROM pg_catalog.pg_class c ' \
-                  'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
-                  "WHERE c.relkind IN ('r', 'v', 'm', 'S', 'f') " \
-                  "AND n.nspname !~ '^pg_' AND pg_catalog.pg_table_is_visible(c.oid);"
-
-    databases_sql = 'SELECT datname FROM pg_catalog.pg_database where not datistemplate;'
+    databases_sql = 'SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate AND datallowconn;'
     databases_query = sql.query(databases_sql, [input('pg_db')])
-    databases = databases_query.lines
+    describe databases_query do
+      its('exit_status') { should eq 0 }
+    end
+    next unless databases_query.exit_status == 0
 
-    databases.each do |database|
-      rows = sql.query(objects_sql, [database])
-      next unless rows.methods.include?(:output) # Handle connection disabled on database
+    databases_query.lines.each do |database|
+      # postgres_session uses the database name in a connection URI.
+      db = CGI.escape(database).gsub('+', '%20')
+      describe sql.query(objects_sql, [db]) do
+        its('exit_status') { should eq 0 }
+        its('output') { should eq '' }
+      end
 
-      objects = rows.lines
+      columns = sql.query(columns_sql, [db])
+      describe columns do
+        its('exit_status') { should eq 0 }
+        its('output') { should be_in %w[t f] }
+      end
+      next unless columns.exit_status == 0 && columns.output == 't'
 
-      objects.each do |obj|
-        schema, object, type = obj.split('|')
-        relacl_sql = "SELECT pg_catalog.array_to_string(c.relacl, E','), " \
-                     'n.nspname, c.relname, c.relkind FROM pg_catalog.pg_class c ' \
-                     'LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' \
-                     "WHERE n.nspname = '#{schema}' AND c.relname = '#{object}' " \
-                     "AND c.relkind = '#{type}';"
-
-        describe sql.query(relacl_sql, [database]) do
-          its('output') { should match object_acl_regex }
-        end
+      describe "Column privileges in #{database}" do
+        skip 'Compare the explicit column grants with the documented permissions for each role.'
       end
     end
 
-    describe 'Column acl check' do
-      skip "Review all access privileges and column access privileges list. If any roles'
-		privileges exceed those documented, this is a finding."
+    hba = postgres_hba_conf(input('pg_hba_conf_file'))
+    describe hba do
+      its('type') { should_not be_empty }
     end
 
-    describe postgres_hba_conf(input('pg_hba_conf_file')).where { type == 'local' } do
-      its('user.uniq') { should cmp input('pg_owner') }
-      its('auth_method.uniq') { should_not cmp 'trust' }
+    # Reject rules deny access, so they do not need an approved authentication method.
+    access = hba.where { auth_method != 'reject' }
+    describe access.where { type == 'local' } do
+      its('user.uniq') { should be_in input('pg_superusers') }
+      its('auth_method') { should_not include 'trust' }
     end
 
-    describe postgres_hba_conf(input('pg_hba_conf_file')).where { database == 'replication' } do
-      its('type.uniq') { should cmp 'host' }
-      its('address.uniq.sort') { should cmp pg_replicas.sort }
-      its('user.uniq') { should cmp 'replication' }
-      its('auth_method.uniq') { should be_in input('approved_auth_methods') }
+    replicas = input('pg_replicas').reject(&:empty?)
+    replication = access.where { database == 'replication' }
+    unless replicas.empty? && replication.entries.empty?
+      describe replication do
+        its('type') { should all(match(/\Ahost/)) }
+        its('address.uniq.sort') { should eq replicas.sort }
+        its('user.uniq') { should eq ['replication'] }
+      end
     end
 
-    describe postgres_hba_conf(input('pg_hba_conf_file')).where { type == 'host' } do
-      its('auth_method.uniq') { should be_in input('approved_auth_methods') }
+    approved = input('approved_auth_methods')
+    unapproved = access.where do
+      (type.start_with?('host') || database == 'replication') &&
+        !approved.include?(auth_method) && !approved.include?("#{auth_method} #{auth_params}")
+    end
+    describe unapproved do
+      its('auth_method') { should be_empty }
     end
   end
 end

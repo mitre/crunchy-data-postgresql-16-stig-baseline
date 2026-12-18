@@ -41,10 +41,19 @@ $ sudo systemctl reload postgresql-${PGVER?}"
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
+  connected = begin
+    sql_output = sql.query('SHOW pgaudit.log;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
   pgaudit_types = %w[ddl role write]
 
   pgaudit_types.each do |type|
-    describe sql.query('SHOW pgaudit.log;', [input('pg_db')]) do
+    describe sql_output do
       its('output') { should include type }
     end
   end

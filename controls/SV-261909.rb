@@ -1,3 +1,5 @@
+require 'shellwords'
+
 control 'SV-261909' do
   title 'PostgreSQL must reveal detailed error messages only to the information system security officer (ISSO), information system security manager (ISSM), system administrator (SA), and database administrator (DBA).'
   desc %q(If the DBMS provides too much information in error logs and administrative messages to the screen, this could lead to compromise. The structure and content of error messages need to be carefully considered by the organization and development team. The extent to which the information system is able to identify and handle error conditions is guided by organizational policy and operational requirements.
@@ -70,10 +72,73 @@ client_min_messages = error'
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('SHOW client_min_messages;', [input('pg_db')]) do
-    its('output') { should match(/^error$/i) }
+  connected = begin
+    sql_output = sql.query('SHOW client_min_messages;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
   end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe sql_output do
+    its('output') { should eq 'error' }
+  end
+
+  destinations = sql.query('SHOW log_destination;', [input('pg_db')])
+  describe destinations do
+    its('exit_status') { should eq 0 }
+  end
+  next unless destinations.exit_status == 0
+
+  targets = destinations.output.downcase.delete('"').split(',').map(&:strip)
+  if targets.include?('syslog')
+    describe 'Syslog permissions' do
+      skip 'Verify root ownership and mode 0600 at the configured syslog destination.'
+    end
+  end
+  next if (targets & %w[stderr csvlog jsonlog]).empty?
+
+  collector = sql.query('SHOW logging_collector;', [input('pg_db')])
+  describe collector do
+    its('exit_status') { should eq 0 }
+  end
+  next unless collector.exit_status == 0
+
+  if collector.output == 'off'
+    describe 'PostgreSQL log permissions' do
+      skip 'Verify the owner and permissions where the service redirects stderr.'
+    end
+    next
+  end
+
   describe sql.query('SHOW log_file_mode;', [input('pg_db')]) do
+    its('exit_status') { should eq 0 }
     its('output') { should cmp '0600' }
+  end
+
+  log_dir = input('pg_log_dir')
+  log_dir = "./#{log_dir}" if log_dir.start_with?('-')
+  describe directory(log_dir) do
+    it { should be_directory }
+  end
+
+  logs = command("find -H #{Shellwords.escape(log_dir)} -type f -print")
+  describe logs do
+    its('exit_status') { should eq 0 }
+  end
+  next unless logs.exit_status == 0
+
+  if logs.stdout.empty?
+    describe 'PostgreSQL log files' do
+      skip 'No files were found. Verify pg_log_dir and the active log destination.'
+    end
+  end
+
+  logs.stdout.lines(chomp: true).each do |path|
+    describe file(path) do
+      it { should be_owned_by input('pg_owner') }
+      its('mode') { should cmp '0600' }
+    end
   end
 end

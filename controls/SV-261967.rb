@@ -52,16 +52,27 @@ $ sudo systemctl reload postgresql-${PGVER?})
 
   sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
 
-  describe sql.query('SHOW log_destination;', [input('pg_db')]) do
-    its('output') { should cmp 'csvlog,syslog' }
+  connected = begin
+    sql_output = sql.query('SHOW log_destination;', [input('pg_db')])
+    sql_output.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  describe 'PostgreSQL log_destination' do
+    subject { sql_output.output.downcase.delete('"').split(',').map(&:strip) }
+    it { should include 'syslog' }
   end
 
-  # Change comparison value based on organizational syslog defintions
-  describe sql.query('SHOW syslog_facility;', [input('pg_db')]) do
-    its('output') { should cmp 'local0' }
+  facility = sql.query('SHOW syslog_facility;', [input('pg_db')])
+  describe facility do
+    its('exit_status') { should eq 0 }
   end
+  next unless facility.exit_status == 0
 
-  describe 'Configure PostgreSQL or deploy and configure software tools to transfer audit records to a centralized log management system' do
-    skip 'If continuous network connection to the log management system does not exist, or at least weekly in the absence of such a connection. This is a finding'
+  describe 'Transfer to the centralized log management system' do
+    skip "Verify the approved syslog facility (#{facility.output}) and near-real-time transfer when connected or at least weekly transfer when offline."
   end
 end

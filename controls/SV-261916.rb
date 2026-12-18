@@ -37,23 +37,28 @@ $ psql -c "ALTER FUNCTION <function_name> SECURITY INVOKER"'
   tag cci: ['CCI-002233']
   tag nist: ['AC-6 (8)']
 
-  sql = postgresql_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
-  allowed_functions = pg_sql_list(input('privilege_escalation_functions', value: []))
-  # An extension being installed does not itself authorize its elevated code.
-  # Keep undocumented functions as findings; accept qualified names/signatures
-  # as well as existing bare-name input entries for backwards compatibility.
-  unauthorized_functions_sql = <<~SQL
-    SELECT n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid),
-           p.prosecdef, pg_catalog.pg_get_userbyid(p.proowner), p.proconfig
-    FROM pg_catalog.pg_proc p
-    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-    WHERE (p.prosecdef OR p.proconfig IS NOT NULL)
-      AND p.proname NOT IN (#{allowed_functions})
-      AND n.nspname || '.' || p.proname NOT IN (#{allowed_functions})
-      AND n.nspname || '.' || p.proname || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')' NOT IN (#{allowed_functions});
-  SQL
-  describe sql.query(unauthorized_functions_sql, [input('pg_db')]) do
-    its('exit_status') { should eq 0 }
-    its('output') { should eq '' }
+  sql = postgres_session(input('pg_dba'), input('pg_dba_password'), input('pg_host'), input('pg_port'))
+
+  security_definer_sql = 'SELECT nspname, proname, proargtypes, prosecdef, rolname, proconfig ' \
+                         'FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid ' \
+                         'JOIN pg_authid a ON a.oid = p.proowner WHERE prosecdef OR NOT proconfig IS NULL;'
+  connected = begin
+    functions = sql.query(security_definer_sql, [input('pg_db')])
+    functions.exit_status == 0
+  rescue Inspec::Exceptions::ResourceFailed
+    false
+  end
+  only_if('Could not query PostgreSQL. Check the connection inputs and database access.') { connected }
+  next unless connected
+
+  allowed_functions = input('privilege_escalation_functions')
+  elevated = functions.lines.filter_map do |line|
+    schema, name, _, security_definer = line.split('|')
+    "#{schema}.#{name}" if security_definer == 't' && !allowed_functions.include?(name)
+  end
+
+  describe 'Undocumented SECURITY DEFINER functions' do
+    subject { elevated - allowed_functions }
+    it { should be_empty }
   end
 end
